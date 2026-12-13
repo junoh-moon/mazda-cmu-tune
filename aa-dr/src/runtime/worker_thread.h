@@ -5,7 +5,7 @@
 namespace mx5 { namespace runtime {
 // The stock CMU init sets RLIMIT_STACK (soft) to 128 KiB and glibc 2.11 uses that
 // value as the default pthread stack. The journal/calculation worker keeps its
-// objects (pipeline, holdout, receivers, line buffers) in one frame of several
+// objects (pipeline, receivers, line buffers) in one frame of several
 // hundred KiB, so it must never run on a default-attribute thread: the first
 // call overflows the stack before the boot record is written. The stack is
 // reserved as virtual memory and committed only when touched.

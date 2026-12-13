@@ -49,7 +49,7 @@ say() { echo "$*" | tee -a "$log"; }
 maxload=${SOAK_MAX_LOAD:-4}
 wait_load() { while [ "$(cut -d. -f1 /proc/loadavg)" -ge "$maxload" ]; do sleep 10; done; }
 cd "$repo" || exit 1
-srcs='src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp src/runtime/loader.cpp'
+srcs='src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/runtime/loader.cpp'
 if [ "${SOAK_HOST:-0}" = 1 ]; then
     cc=cc; cxx=g++; arch=''; run=''
     say 'SOAK_HOST=1: native build (development only, not gate evidence)'

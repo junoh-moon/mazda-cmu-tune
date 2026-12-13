@@ -1,4 +1,5 @@
 """Read-only parked check with synthetic bounded journals; no firmware needed."""
+import gzip
 import json
 import hashlib
 import os
@@ -42,11 +43,6 @@ class TrialStatusTests(unittest.TestCase):
                       dict(kind='health', mono_ns=99000000000, hook_installed=True,
                            audit_fault=0, dropped=0, capture_active=True, computation_active=True),
                       dict(kind='position', mono_ns=99000000000, mode=1),
-                      dict(kind='shadow_calibration', mono_ns=99000000000,
-                           gps_anchor_gate='WAITING'),
-                      dict(kind='shadow', mono_ns=99000000000, domain='model',
-                           assist_ready=False, model_valid=False, events=4, intervals=0,
-                           result='E_NO_SEED', pipeline='WAITING'),
                       dict(kind='motion_batch', schema=1, epoch=1, events=[
                           [sensor, sensor, 99000000000, 90000, 0, 0, 0, 0, 1, 0]
                           for sensor in (1, 2, 3)])]
@@ -525,97 +521,107 @@ exec "$MX5DR_REAL_OD" "$@"
             else:
                 self.assertIn('retained_runtime_last_boot=unavailable boot_id=unknown', r.stdout)
 
-    def test_retained_model_rows_survive_aa_reset_without_claiming_current_solution(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        self.trace.append(dict(row, model_valid=True, result='OK', pipeline='OK',
-                               drain_calls_total=40))
-        self.trace.append(dict(kind='shadow_session', mono_ns=99000000000, reset=True))
-        r = self.run_status()
-        self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn('model_solution=not_observed', r.stdout)
-        self.assertIn('calculation_attempt_recent=unavailable', r.stdout)
-        self.assertIn('retained_model_diagnostic_records=2 model_valid_records=1 drain_attempt_records=1', r.stdout)
-        self.assertIn('records_only_not_trial_success', r.stdout)
-
     def test_same_boot_runtime_restart_retains_counts_but_new_boot_resets_them(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row.update(model_valid=True, result='OK', pipeline='OK', drain_calls_total=40)
         for identity in (BOOT, OLD):
             rows = self.trace + [dict(kind='boot', boot_id=identity, mono_ns=99500000000, mode=4),
                                  dict(kind='position', mono_ns=99900000000, mode=1)]
             r = self.run_status(trace=rows)
             self.assertNotEqual(r.returncode, 0)  # New worker has no health yet.
-            self.assertIn('model_solution=not_observed', r.stdout)
             if identity == BOOT:
                 self.assertIn('position_records=2 motion_batches=1', r.stdout)
-                self.assertIn('retained_model_diagnostic_records=1 model_valid_records=1 drain_attempt_records=1', r.stdout)
             else:
                 self.assertIn('position_records=1 motion_batches=0', r.stdout)
-                self.assertIn('retained_model_diagnostic_records=0 model_valid_records=0 drain_attempt_records=0', r.stdout)
 
-    def test_retained_rows_do_not_promote_malformed_model_or_other_boot_end(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        rows = [item for item in self.trace if item is not row]
-        for change in ({'domain': 'qualified'}, {'events': '4'}, {'model_valid': 'true'}):
-            rows.append(dict(row, **change))
-        # A missing/quoted counter is not proof of a drain invocation. Its
-        # otherwise well-formed diagnostic still counts as a retained row.
-        rows.append(dict(row, drain_calls_total='40'))
-        rows.append(dict(kind='capture_end', boot_id=OLD, mono_ns=99900000000))
+    def test_other_boot_capture_end_is_not_the_retained_end(self):
+        rows = self.trace + [dict(kind='capture_end', boot_id=OLD, mono_ns=99900000000)]
         r = self.run_status(trace=rows)
         self.assertIn('capture_end_record=not_observed', r.stdout)
-        self.assertIn('retained_model_diagnostic_records=1 model_valid_records=0 drain_attempt_records=0', r.stdout)
 
     def test_capture_without_computation_preserves_collection_result(self):
         self.trace[1]['active'] = False
         self.trace[2]['computation_active'] = False
-        rows = [row for row in self.trace if row['kind'] != 'shadow']
-        r = self.run_status(trace=rows)
+        r = self.run_status()
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn('capture_active=observed', r.stdout)
         self.assertIn('computation_active=unavailable', r.stdout)
-        self.assertIn('model_diagnostic_recent=unavailable', r.stdout)
 
-    def test_model_queue_count_does_not_claim_input_processing(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row['events'] = 0
+    def test_parked_capture_passes_without_a_model_row(self):
+        # Since 2026-12-13 the worker writes no shadow, shadow_calibration or
+        # shadow_holdout row; a parked start passes on capture evidence alone.
         r = self.run_status()
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn('model_diagnostic_recent=observed events_queued_total=0', r.stdout)
-        self.assertNotIn('inputs_processed', r.stdout)
-
-    def test_parked_wait_for_anchor_is_explicit_without_requiring_a_solution(self):
-        r = self.run_status()
-        self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn('model_diagnostic_recent=observed events_queued_total=4', r.stdout)
-        self.assertIn('model_solution=not_observed', r.stdout)
-        self.assertIn('pipeline=WAITING', r.stdout)
-        self.assertIn('gps_anchor_gate=WAITING', r.stdout)
         self.assertIn('Capture startup evidence only', r.stdout)
 
-    def test_latest_solution_state_replaces_a_previous_valid_result(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        good = dict(row, mono_ns=98000000000, model_valid=True, result='OK', pipeline='OK')
-        self.trace.insert(self.trace.index(row), good)
-        r = self.run_status()
-        self.assertIn('model_solution=not_observed', r.stdout)
-        row.update(model_valid=True, result='OK', pipeline='OK')
-        self.assertIn('model_solution=observed', self.run_status().stdout)
+    def test_removed_model_rows_print_no_status_line_and_change_no_verdict(self):
+        # Rows of the removed MODEL diagnostics (older builds) are ignored: no
+        # GO/NO-GO input read them, and their status lines are gone.
+        old_rows = [dict(kind='shadow_calibration', mono_ns=99000000000, gps_anchor_gate='WAITING'),
+                    dict(kind='shadow', mono_ns=99000000000, domain='model', assist_ready=False,
+                         model_valid=True, events=4, intervals=0, result='OK', pipeline='OK',
+                         drain_calls_total=3),
+                    dict(kind='shadow_holdout', mono_ns=99000000000, domain='model',
+                         assist_ready=False, event='ABORT', reason='source_fault')]
 
-    def test_capture_terminal_records_revoke_recent_health_and_model_snapshot(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row.update(model_valid=True, result='OK', pipeline='OK')
+        def lines(result):  # file sizes and the free space of the test disk vary
+            return [line for line in result.stdout.splitlines()
+                    if 'retained_bytes=' not in line and not line.startswith('storage_available_kib=')]
+        without = self.run_status()
+        with_old = self.run_status(trace=self.trace + old_rows)
+        self.assertEqual(without.returncode, 0, without.stdout)
+        self.assertEqual(with_old.returncode, 0, with_old.stdout)
+        self.assertEqual(lines(with_old), lines(without))
+        for gone in ('model_diagnostic_recent=', 'calculation_attempt_recent=', 'model_solution=',
+                     'gps_anchor_gate=', 'retained_model_diagnostic_records=', 'model_valid_records=',
+                     'drain_attempt_records='):
+            self.assertNotIn(gone, with_old.stdout)
+        self.assertIn('\nlast_position_rejection_30s=none_observed last_motion_reset_30s=none_observed '
+                      'last_model_exclusion_30s=none_observed\n', with_old.stdout)
+
+    def test_persistent_counts_before_capture_end_are_labelled_partial(self):
+        # Survey defect D4 (2026-12-11 drive): menu 3 printed position_records=261
+        # motion_batches=0 capture_end_record=not_observed while the export held
+        # 67,616 motion_batch rows and a capture_end. The persistent profile keeps
+        # motion batches and raw-context POSITION rows in raw.<N>.jsonl.gz
+        # (raw_hold.h), which this check does not read, and menu 3 runs it before
+        # finish_capture.sh writes the capture end.
+        self.trace[0]['log_profile'] = 'persistent'
+        self.trace = [row for row in self.trace if row['kind'] != 'motion_batch']
+        (self.logs / 'raw.1.jsonl.gz').write_bytes(gzip.compress(
+            b'{"kind":"motion_batch","schema":1,"epoch":1,"events":[]}\n'))
+        r = self.run_status()
+        self.assertIn('position_records=1 motion_batches=0 capture_end_record=not_observed '
+                      'counts=so_far count_scope=plain_trace raw_stream_rows=not_counted '
+                      'records_only_not_current_readiness', r.stdout)
+        # After the capture end the plain trace counts are final; the raw stream stays uncounted.
+        r = self.run_status(trace=self.trace + [dict(kind='capture_end', boot_id=BOOT, mono_ns=99500000000)])
+        self.assertIn('capture_end_record=observed counts=journal_end count_scope=plain_trace '
+                      'raw_stream_rows=not_counted', r.stdout)
+        # The full profile writes motion batches into the plain trace itself.
+        del self.trace[0]['log_profile']
+        r = self.run_status()
+        self.assertIn('capture_end_record=not_observed counts=so_far count_scope=plain_trace '
+                      'records_only_not_current_readiness', r.stdout)
+        # A previous boot's journal has ended, with or without a capture end row.
+        (self.root / 'proc/sys/kernel/random/boot_id').write_text(OLD + '\n')
+        (self.root / 'proc/uptime').write_text('2.00 1.00\n')
+        r = self.run_status()
+        self.assertIn('retained_runtime_last_boot=previous_boot boot_id=' + BOOT + ' position_records=1 '
+                      'motion_batches=0 capture_end_record=not_observed counts=journal_end '
+                      'count_scope=plain_trace records_only_not_current_readiness', r.stdout)
+        # No retained boot: nothing was counted.
+        (self.logs / 'trace.0.jsonl').unlink()
+        r = self.run_status(trace=[dict(kind='position', mono_ns=100000000000, mode=1)])
+        self.assertIn('retained_runtime_last_boot=unavailable boot_id=unknown position_records=0 '
+                      'motion_batches=0 capture_end_record=not_observed counts=none', r.stdout)
+
+    def test_capture_terminal_records_revoke_recent_capture(self):
         for kind in ('capture_end', 'capture_incomplete'):
             r = self.run_status(trace=self.trace + [dict(kind=kind, mono_ns=99000000000,
                                                         boot_id=BOOT)])
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn('capture_active=unavailable', r.stdout)
-            self.assertIn('model_diagnostic_recent=unavailable', r.stdout)
-            self.assertIn('model_solution=not_observed', r.stdout)
 
-    def test_model_boundaries_revoke_prior_solution_without_losing_raw_capture(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row.update(model_valid=True, result='OK', pipeline='OK')
+    def test_model_boundaries_keep_raw_capture(self):
         for boundary in (dict(kind='shadow_session', mono_ns=99000000000, reset=True),
                          dict(kind='shadow_bus', mono_ns=99000000000, reset=True),
                          dict(kind='shadow_input_reset', mono_ns=99000000000,
@@ -626,43 +632,15 @@ exec "$MX5DR_REAL_OD" "$@"
             result = self.run_status(trace=self.trace + [boundary])
             self.assertEqual(result.returncode, 0, boundary)
             self.assertIn('capture_active=observed', result.stdout)
-            self.assertIn('model_diagnostic_recent=unavailable', result.stdout)
-            self.assertIn('model_solution=not_observed', result.stdout)
-            self.assertIn('gps_anchor_gate=none_observed', result.stdout)
 
-    def test_primary_pipeline_reset_retracts_old_solution_and_shows_reason(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row.update(model_valid=True, result='OK', pipeline='OK')
+    def test_primary_pipeline_reset_shows_its_reason(self):
         reset = dict(kind='shadow_pipeline_reset', mono_ns=99000000000,
                      domain='model', assist_ready=False, reason='BAD_INPUT',
                      operation='raw', input_ns=99000000000,
                      receive_seq=45, sensor=1, call=0, resets=1)
         result = self.run_status(trace=self.trace + [reset])
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn('model_solution=not_observed', result.stdout)
         self.assertIn('last_pipeline_reset_this_boot=BAD_INPUT operation=raw receive_seq=45', result.stdout)
-
-    def test_drain_counter_is_a_separate_calculation_attempt_not_a_solution(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row['drain_calls_total'] = 3
-        row['events'] = 0
-        result = self.run_status()
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn('calculation_attempt_recent=observed drain_calls_total=3 intervals_total=0', result.stdout)
-        self.assertIn('model_solution=not_observed', result.stdout)
-
-    def test_missing_stale_future_or_malformed_model_diagnostic_is_not_observed(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        for change in ({'mono_ns': 1000000000}, {'mono_ns': 101000000000},
-                       {'events': -1}, {'events': '4'}, {'domain': 'qualified'}):
-            rows = [dict(item, **change) if item is row else item for item in self.trace]
-            result = self.run_status(trace=rows)
-            self.assertEqual(result.returncode, 0, change)
-            self.assertIn('model_diagnostic_recent=unavailable', result.stdout)
-            self.assertNotIn('events_queued_total=', result.stdout)
-        result = self.run_status(trace=[item for item in self.trace if item is not row])
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('model_diagnostic_recent=unavailable', result.stdout)
 
     def test_position_and_rejection_reasons_are_visible(self):
         rows = [row for row in self.trace if row['kind'] != 'position']
@@ -741,12 +719,9 @@ exec "$MX5DR_REAL_OD" "$@"
 
     def test_silent_writer_stop_does_not_reuse_five_second_old_health(self):
         self.trace[2]['mono_ns'] = 94000000000
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row.update(model_valid=True, result='OK', pipeline='OK')
         r = self.run_status()
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn('health_recent=unavailable window=5s', r.stdout)
-        self.assertIn('model_solution=not_observed', r.stdout)
 
     def test_persistent_profile_health_window_and_digest_receipts(self):
         # log_profile=persistent (validation/PERSISTENT_LOGGING_2026-10-06.md):
@@ -809,27 +784,9 @@ exec "$MX5DR_REAL_OD" "$@"
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn('collector_poll_recent=unavailable window=8s', r.stdout)
 
-    def test_old_model_snapshot_is_not_presented_as_current_solution(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row.update(mono_ns=97000000000, model_valid=True, result='OK', pipeline='OK')
-        r = self.run_status()
-        self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn('model_diagnostic_recent=unavailable', r.stdout)
-        self.assertIn('model_solution=not_observed', r.stdout)
-
-    def test_calculation_attempt_requires_an_actual_drain_counter(self):
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        for counter, observed in ((None, False), (0, False), (1, True), ('1', False)):
-            row['drain_calls_total'] = counter
-            r = self.run_status()
-            self.assertIn('calculation_attempt_recent=' + ('observed' if observed else 'unavailable'), r.stdout)
-            self.assertEqual(r.returncode, 0, r.stdout)
-
     def test_pipeline_reset_reason_survives_a_later_successful_input(self):
         self.trace.insert(3, dict(kind='shadow_pipeline_reset', mono_ns=98000000000,
                                  reason='LATE', operation='raw', receive_seq=45))
-        row = next(row for row in self.trace if row['kind'] == 'shadow')
-        row['pipeline'] = 'OK'
         r = self.run_status()
         self.assertIn('last_pipeline_reset_this_boot=LATE operation=raw receive_seq=45', r.stdout)
         self.assertIn('capture_active=observed', r.stdout)
@@ -996,8 +953,6 @@ exec "$MX5DR_REAL_OD" "$@"
             dict(kind='health', mono_ns=later, hook_installed=True, audit_fault=0, dropped=0,
                  capture_active=True, computation_active=True),
             dict(kind='position', mono_ns=later, mode=0),
-            dict(kind='shadow', mono_ns=later, domain='model', assist_ready=False, model_valid=False,
-                 events=9, intervals=0, result='E_NO_SEED', pipeline='WAITING'),
             dict(kind='capture_end', boot_id=BOOT, mono_ns=later)]
         collector = self.collector + [dict(kind='position_poll_error', reason='unavailable',
                                            observed_at_mono_ns=later)]
@@ -1105,7 +1060,7 @@ exec "$MX5DR_REAL_OD" "$@"
         r = self.run_status(self.beta_trace())
         self.assertIn('runtime_current_boot=observed mode=5', r.stdout)
         for line in ('capture_active=observed', 'computation_active=observed',
-                     'model_diagnostic_recent=observed', 'wheels_received_recently=observed',
+                     'wheels_received_recently=observed',
                      'collector_poll_recent=observed'):
             self.assertIn(line, r.stdout)
         self.assertNotIn('BETA NO_FIX', r.stdout)  # absent field: no line

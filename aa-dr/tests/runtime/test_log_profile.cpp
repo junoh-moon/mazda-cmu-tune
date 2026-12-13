@@ -65,11 +65,6 @@ static void rate_limits() {
     assert(count("boot")==1 && count("health")==3);                 // t=1, 11, 21
     log.row(row("health",",\"capture_active\":false").c_str(),26*S,emit,0);
     assert(count("health")==4);                                     // terminal row always kept
-    for(unsigned t=0;t<30;++t) {
-        log.row(row("shadow").c_str(),30*S+t*100000000ULL,emit,0);
-        log.row(row("shadow_calibration").c_str(),30*S+t*100000000ULL,emit,0);
-    }
-    assert(count("shadow")==1 && count("shadow_calibration")==1);
     // beta_summary: 1/s while live, 1/10 s otherwise, terminal states always.
     out.clear();
     for(unsigned t=0;t<20;++t)log.row(row("beta_summary",",\"state\":\"ARMED\"").c_str(),40*S+t*S,emit,0);

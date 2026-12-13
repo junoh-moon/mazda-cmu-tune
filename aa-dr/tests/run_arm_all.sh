@@ -171,13 +171,13 @@ if arm_case lds-association-channel-test; then
     done
 fi
 if arm_case runtime-lds-association-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/adapter/runtime_lds_association_test.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/runtime-lds-association-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/adapter/runtime_lds_association_test.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/runtime-lds-association-test"
     for scenario in adopted freeze audit journal_failure pre_stopped fork journal bounds drain_bus drain_session; do
         $timing "runtime-lds-association-test $scenario" qemu-arm -L "$QEMU_SYSROOT" "$build/runtime-lds-association-test" "$scenario"
     done
 fi
 if arm_case worker-lds-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/worker-lds-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/worker-lds-test"
     for scenario in capture occupied pre_stopped bounded malformed wrong_uid; do
         qemu-arm -L "$QEMU_SYSROOT" "$build/worker-lds-test" "$scenario"
     done
@@ -191,7 +191,7 @@ if arm_case lds-source-bus-test; then
     qemu-arm -L "$QEMU_SYSROOT" "$build/lds-source-bus-test"
 fi
 if arm_case worker-lds-source-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds_source.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/worker-lds-source-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds_source.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/worker-lds-source-test"
     for scenario in position_first sideband_first mismatch late_conflict pre_stopped malformed_recovery first_bus startup_bus bus_reconnect; do
         $timing "worker-lds-source-test $scenario" qemu-arm -L "$QEMU_SYSROOT" "$build/worker-lds-source-test" "$scenario"
     done
@@ -272,7 +272,7 @@ if arm_case chan-rows-test; then
     qemu-arm -L "$QEMU_SYSROOT" "$build/chan-rows-test"
 fi
 if arm_case journal-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_JOURNAL_TURN src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" tests/runtime/test_journal.cpp -ldl -pthread -lrt -lm -o "$build/journal-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_JOURNAL_TURN src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" tests/runtime/test_journal.cpp -ldl -pthread -lrt -lm -o "$build/journal-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test"
     MX5_PHYSICAL_LANE=0 sh tests/runtime/run_fixture_case.sh qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --writer-isolation
     $timing "journal-test --writer-other" qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --writer-other
@@ -303,7 +303,7 @@ run_worker_case() {
 worker_session_built=0
 build_worker_session() {
     [ "$worker_session_built" = 0 ] || return 0
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STEP_CLOCK src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" tests/runtime/test_worker_session.cpp tests/runtime/stepped_clock_fixture.cpp -ldl -pthread -lrt -lm -o "$build/worker-session-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STEP_CLOCK src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" tests/runtime/test_worker_session.cpp tests/runtime/stepped_clock_fixture.cpp -ldl -pthread -lrt -lm -o "$build/worker-session-test"
     worker_session_built=1
 }
 for scenario in destroy recreate status failed_create ambiguous inflight bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight bus_free_inflight bus_late_same; do
@@ -316,7 +316,7 @@ for scenario in bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus
 done
 if arm_case model-session-reset-and-input; then
     for fixture in reset input; do
-        "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" "tests/runtime/test_model_session_$fixture.cpp" -ldl -pthread -lrt -lm -o "$build/model-session-$fixture-test"
+        "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" "tests/runtime/test_model_session_$fixture.cpp" -ldl -pthread -lrt -lm -o "$build/model-session-$fixture-test"
         qemu-arm -L "$QEMU_SYSROOT" "$build/model-session-$fixture-test"
         if [ "$fixture" = reset ]; then qemu-arm -L "$QEMU_SYSROOT" "$build/model-session-$fixture-test" bus; fi
     done
@@ -333,7 +333,7 @@ if arm_case loader-test; then
     qemu-arm -L "$QEMU_SYSROOT" -E "LD_PRELOAD=$preload" "$build/loader-test" "$preload"
 fi
 if arm_case assist-worker-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_assist_worker.cpp src/runtime/assist_worker.cpp src/runtime/core_bridge.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -pthread -ldl -lrt -lm -o "$build/assist-worker-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_assist_worker.cpp src/runtime/assist_worker.cpp src/runtime/core_bridge.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -pthread -ldl -lrt -lm -o "$build/assist-worker-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/assist-worker-test"
 fi
 if arm_case adapter-arm; then
@@ -396,7 +396,7 @@ if arm_case assist-dso; then
 fi
 
 if arm_case navigation-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp tests/navigation/test_navigation.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$build/navigation-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp tests/navigation/test_navigation.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$build/navigation-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/navigation-test"
 fi
 if arm_case vim-parser-test; then
@@ -439,9 +439,9 @@ if arm_case live-pipeline-test; then
 fi
 
 # The same worker algorithms and test fixtures on the release ARM32 ABI.
-if arm_case gyro-bias-gps-wheel-and-holdout; then
-    for fixture in gyro_bias gps_wheel holdout; do
-      "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc "tests/navigation/test_${fixture}.cpp" src/navigation/pipeline.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -o "$build/${fixture}-test"
+if arm_case gyro-bias-and-gps-wheel; then
+    for fixture in gyro_bias gps_wheel; do
+      "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc "tests/navigation/test_${fixture}.cpp" src/navigation/pipeline.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -o "$build/${fixture}-test"
       qemu-arm -L "$QEMU_SYSROOT" "$build/${fixture}-test"
     done
 fi
@@ -449,17 +449,11 @@ if arm_case wheel-scale-test; then
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/navigation/test_wheel_scale.cpp -lm -o "$build/wheel-scale-test"
     env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/wheel-scale-test"
 fi
-if arm_case shadow-log-and-calibration-logs; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_shadow_log.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -o "$build/shadow-log-test"
-    qemu-arm -L "$QEMU_SYSROOT" "$build/shadow-log-test"
-    MX5DR_SHADOW_FIXTURE="qemu-arm -L $QEMU_SYSROOT $build/shadow-log-test" \
-        python3 -m unittest discover -s tests/journal -p test_calibration_logs.py -v
-fi
 
 # G3 store functional and product read measurements. The mailbox physical
 # lane is a separate native-host job.
 if arm_case g3-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STORE_POLL tests/runtime/test_g3.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$build/g3-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STORE_POLL tests/runtime/test_g3.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$build/g3-test"
     env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/g3-test"
 fi
 # Map-steered tunnel heading and the cadence resume (validation/TUNNEL_MAP_STEER_2026-11-14.md):
@@ -477,14 +471,14 @@ fi
 if arm_case beta-and-beta-cadence; then
     for name in navigation/test_beta runtime/test_beta_cadence runtime/test_position_shift runtime/test_wheel_scale_store runtime/test_wheel_scale_pipeline; do
         out=$build/$(basename "$name" | tr _ -)
-        "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc "tests/$name.cpp" src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$out"
+        "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc "tests/$name.cpp" src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$out"
         env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$out"
     done
 fi
 worker_beta_built=0
 build_worker_beta() {
     [ "$worker_beta_built" = 0 ] || return 0
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STEP_CLOCK src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp "$build/core.o" src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp -Wl,--wrap=fsync -ldl -pthread -lrt -lm -o "$build/worker-beta-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STEP_CLOCK src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp -Wl,--wrap=fsync -ldl -pthread -lrt -lm -o "$build/worker-beta-test"
     worker_beta_built=1
 }
 for scenario in motion_backpressure g3_park ws_park g3_garage g3_after_save g3_after_save_fault g3_cancel g3_move g3_stop g3_fault g3_send g3_send_conflict g3_send_off g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir; do

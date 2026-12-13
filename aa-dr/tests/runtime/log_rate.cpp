@@ -4,7 +4,7 @@
 // Runs the product journal path in simulated time: the real adapter
 // POSITION/SEND logic with the product runtime Options (BETA, session
 // observation declined as with the vehicle's libpatch), the real row
-// formatters, Pipeline/GpsHoldout/BetaController, drain_motion with the real
+// formatters, Pipeline/BetaController, drain_motion with the real
 // channel check, the Journal and the PersistentLog filter. The worker turn
 // below mirrors run_worker_association's order (observations, motion, MODEL
 // tick, BETA tick, 1 s health); it is not the worker thread itself.
@@ -325,13 +325,11 @@ int main(int argc,char** argv) {
         "\"motion_log_format\":\"motion_batch_v1\",\"motion_sampling\":false,"
         "\"wheel_kmh_per_count\":%.9g,\"wheel_zero_kmh\":%.9g}",model.wheel_kmh_per_count,model.wheel_zero_kmh);
     j.line(line);
-    N::Pipeline navigation;N::GpsHoldout holdout;
+    N::Pipeline navigation;
     const mx5_dr_context context={1,1,1};
     if(!navigation.init_model(model,mx5_dr_default_config(),context,true,true,true) ||
-       !holdout.init_model(model,mx5_dr_default_config(),context) ||
        !navigation.enable_beta(mx5::runtime::beta_profile_tunnel()))return 70;
     mx5::runtime::BetaController beta(beta_shared);
-    mx5::runtime::ModelSession model_session;mx5::runtime::ModelBus model_bus;
     // runtime.cpp: the worker's three switches of the GPS lag shift.
     navigation.set_position_shift(position_shift);
     if(!beta.set_position_shift(position_shift))return 70;
@@ -355,7 +353,7 @@ int main(int argc,char** argv) {
     mx5::runtime::MotionBatch batch;SimReceiver receiver;SimChanReceiver side;
     unsigned last_speed_raw=0,last_rpm_raw=0;bool side_started=false;double previous_kmh=0;
     Drive drive;Truth frozen=drive.truth();
-    uint64_t sequence=0,last_health=0,last_calibration=0,last_shadow=0,drain_calls=0;
+    uint64_t sequence=0,last_health=0;
     unsigned other_counter=0;
     const uint64_t start=clock_ns(0),step=10000000ULL; // 10 ms simulation step
     const uint64_t end=start+uint64_t(seconds)*1000000000ULL;
@@ -438,29 +436,18 @@ int main(int argc,char** argv) {
                 const uint64_t resets=navigation.status().resets;
                 navigation.enqueue_position(o);
                 journal_pipeline_reset(j,navigation,resets,"position",o.mono_ns,0,0,o.call_sequence);
-                holdout.enqueue_position(o);
                 beta.position(j,o,now);
                 if(g3.active())g3.position(j,o,navigation.g3_motion());
                 if(g3.active())g3_send.position(j,o,navigation.g3_motion().speed_mps,now);
             }
         }
-        drain_motion(j,batch,receiver,navigation,holdout,true);
+        drain_motion(j,batch,receiver,navigation,true);
         side.tick(now);
         if(quiet_profile)drain_channels(j,side);
         if(now>navigation.reorder_ns()) {
             const uint64_t resets=navigation.status().resets,watermark=now-navigation.reorder_ns();
-            navigation.drain(watermark);++drain_calls;
+            navigation.drain(watermark);
             journal_pipeline_reset(j,navigation,resets,"drain",watermark);
-            holdout.drain(watermark);
-        }
-        journal_holdout(j,holdout,now);
-        if(now-last_calibration>=1000000000ULL) {
-            last_calibration=now;
-            if(mx5::runtime::format_shadow_calibration(line,sizeof line,now,navigation.calibration(),
-                navigation.wheel_calibration(),N::anchor_gate_name(navigation.anchor_gate())))j.line(line);
-        }
-        if(now-last_shadow>=100000000ULL) {
-            last_shadow=now;journal_shadow(j,now,navigation,model_session,model_bus,drain_calls);
         }
         if(beta.cadence_fence(j,now)==mx5::runtime::BETA_CADENCE_RESET)navigation.fence_beta();
         if(beta.take_cadence_reset(now))navigation.fence_beta();

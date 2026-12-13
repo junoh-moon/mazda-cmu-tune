@@ -11,7 +11,6 @@
 #include "storage.h"
 #include "sha256.h"
 #include "motion_batch.h"
-#include "shadow_log.h"
 #include "request_log.h"
 #include "../adapter/bus_hooks.h"
 #include "worker_tick.h"
@@ -1165,15 +1164,6 @@ void journal_motion(Journal &j, mx5::runtime::MotionBatch &batch,
   }
 }
 
-void journal_holdout(Journal &j,N::GpsHoldout &holdout,uint64_t now) {
-  N::HoldoutResult result;
-  char line[2200];
-  while(holdout.pop(&result)) {
-    if(mx5::runtime::format_shadow_holdout(line,sizeof line,now,result))j.line(line);
-    else j.fail();
-  }
-}
-
 bool format_motion_rejected(char* line,size_t capacity,const N::ReceiveDiagnostic& d) {
   const N::RawEvent& r=d.rejected;
   const int n=snprintf(line,capacity,
@@ -1306,7 +1296,7 @@ void note_late(const N::RawEvent& raw,const N::ReceiveDiagnostic& d) {
 // VIM side channel (validation/VIM_CHANNEL_CAPTURE_2026-10-10.md): logging
 // only. Bounded nonblocking drain after the motion drain; the batches only
 // reach the persistent profile's chan_digest statistics, never the
-// Pipeline, the holdout, BETA or the adapter.
+// Pipeline, BETA or the adapter.
 template<class Receiver>
 void drain_channels(Journal& j,Receiver& channels) {
   for(unsigned i=0;i<32 && !j.failed;++i) {
@@ -1318,7 +1308,7 @@ void drain_channels(Journal& j,Receiver& channels) {
 }
 template<class Receiver>
 void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
-                  N::Pipeline& navigation,N::GpsHoldout& holdout,bool compute,
+                  N::Pipeline& navigation,bool compute,
                   uint64_t model_since_ns=0,bool bus_boundary=false,mx5::runtime::G3TokenWatch* watch=0) {
 #ifdef MX5DR_TEST_JOURNAL_TURN
   struct TurnTimer {
@@ -1365,7 +1355,6 @@ void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
             journal_latch_gap(j,"cleared_by_rejection",d.reason,missing,span,navigation);
           navigation.reset(c);
         }
-        holdout.reset(c,N::HOLDOUT_SOURCE_FAULT);
       }
       snprintf(line,sizeof line,
           "{\"kind\":\"shadow_input_reset\",\"mono_ns\":%llu,\"reason\":\"%s\","
@@ -1399,7 +1388,7 @@ void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
       }
       const uint64_t resets=navigation.status().resets;
       motion_gap_accept(j,raw,navigation,enabled);
-      if(enabled) {navigation.enqueue_raw(raw);holdout.enqueue_raw(raw);}
+      if(enabled) navigation.enqueue_raw(raw);
       else if(raw.kind==N::REVERSE)navigation.exclude_reverse_event(raw); // change not computed
       // G3 moved_before_session: the watch's pre-session view ends here.
       if(enabled && watch && raw.kind==N::WHEELS)watch->admit();
@@ -1548,7 +1537,7 @@ bool finish_capture(Journal& j,const char* boot_id,uint64_t cutoff,uint64_t now,
 }
 
 void sync_model_session(Journal& j,mx5::runtime::ModelSession& session,
-                       N::Pipeline& navigation,N::GpsHoldout& holdout) {
+                       N::Pipeline& navigation) {
   const A::S::Snapshot current=A::read_issue_session();
   const uint64_t now=clock_ns(0);
   const mx5::runtime::ModelSession::Update update=session.update(current,now);
@@ -1560,8 +1549,7 @@ void sync_model_session(Journal& j,mx5::runtime::ModelSession& session,
       disable_mutation();return;
     }
     ++c.session_epoch;++c.generation;
-    navigation.reset(c);holdout.reset(c,N::HOLDOUT_SESSION_RESET);
-    journal_holdout(j,holdout,now);
+    navigation.reset(c);
   }
   char observed[200],line[700];
   if(!mx5::runtime::format_session_trace(observed,sizeof observed,current,false)) { j.fail();return; }
@@ -1575,7 +1563,7 @@ void sync_model_session(Journal& j,mx5::runtime::ModelSession& session,
   if(n>0 && size_t(n)<sizeof line)j.line(line);else j.fail();
 }
 void sync_model_bus(Journal& j,mx5::runtime::ModelBus& bus,
-                    N::Pipeline& navigation,N::GpsHoldout& holdout) {
+                    N::Pipeline& navigation) {
   const mx5::runtime::bus_trace::Boundary current=A::read_position_bus();
   const uint64_t now=clock_ns(0);
   const mx5::runtime::ModelBus::Update update=bus.update(current,now);
@@ -1587,8 +1575,7 @@ void sync_model_bus(Journal& j,mx5::runtime::ModelBus& bus,
       disable_mutation();return;
     }
     ++c.source_epoch;++c.generation;
-    navigation.reset(c);holdout.reset(c,N::HOLDOUT_BUS_RESET);
-    journal_holdout(j,holdout,now);
+    navigation.reset(c);
   }
   char observed[128],line[600];
   if(!mx5::runtime::format_bus_trace(observed,sizeof observed,current.connection)) { j.fail();return; }
@@ -1602,8 +1589,8 @@ void sync_model_bus(Journal& j,mx5::runtime::ModelBus& bus,
   if(n>0 && size_t(n)<sizeof line)j.line(line);else j.fail();
 }
 void sync_model_boundaries(Journal& j,mx5::runtime::ModelSession& session,
-                           mx5::runtime::ModelBus& bus,N::Pipeline& nav,N::GpsHoldout& hold) {
-  sync_model_session(j,session,nav,hold);sync_model_bus(j,bus,nav,hold);
+                           mx5::runtime::ModelBus& bus,N::Pipeline& nav) {
+  sync_model_session(j,session,nav);sync_model_bus(j,bus,nav);
 }
 void rejected_model_position(Journal& j,const A::Observation& o,const char* reason,
                              const mx5::runtime::ModelSession& session,
@@ -1617,47 +1604,6 @@ void rejected_model_position(Journal& j,const A::Observation& o,const char* reas
       (unsigned long long)session.current().revision,(unsigned long long)bus.epoch(),
       (unsigned long long)bus.current().revision);
   if(n>0 && size_t(n)<sizeof line)j.line(line);else j.fail();
-}
-
-// One MODEL diagnostic row (100 ms cadence in the worker).
-void journal_shadow(Journal& j,uint64_t now,const N::Pipeline& navigation,
-                    const mx5::runtime::ModelSession& model_session,
-                    const mx5::runtime::ModelBus& model_bus,uint64_t drain_calls) {
-  char line[2048];
-  const N::Diagnostic d=navigation.diagnostic(now);
-  char lat[48],lon[48],heading[48],speed[48],error[48],preview[97]="";
-  json_number(d.snapshot.latitude_deg,lat);json_number(d.snapshot.longitude_deg,lon);
-  json_number(d.snapshot.body_heading_rad,heading);json_number(d.snapshot.speed_mps,speed);
-  json_number(d.snapshot.error_budget_m,error);
-  uint8_t bytes[48];
-  const bool encoded=mx5::runtime::encode_model_location_preview(d.snapshot,bytes);
-  if(encoded)hex48(bytes,preview);
-  const int formatted=snprintf(line,sizeof line,
-      "{\"kind\":\"shadow\",\"mono_ns\":%llu,\"domain\":\"model\","
-      "\"model_session_epoch\":%llu,\"session_revision\":%llu,"
-      "\"model_bus_epoch\":%llu,\"bus_revision\":%llu,"
-      "\"model_valid\":%s,\"assist_ready\":false,\"state\":%u,"
-      "\"result\":\"%s\",\"pipeline\":\"%s\",\"uncertainties\":%u,"
-      "\"events\":%llu,\"intervals\":%llu,\"resets\":%llu,\"rejected\":%llu,"
-      "\"drain_calls_total\":%llu,"
-      "\"frontier_ns\":%llu,\"lat\":%s,\"lon\":%s,\"heading_rad\":%s,"
-      "\"speed_mps\":%s,\"error_model_m\":%s,\"stopped\":%s,"
-      "\"yaw_zero\":%.17g,\"calibration_version\":%llu,\"wheel_scale\":%.17g,"
-      "\"wheel_scale_version\":%llu,\"preview_encoded\":%s,\"location_preview_hex\":\"%s\"}",
-      (unsigned long long)now,(unsigned long long)navigation.context().session_epoch,
-      (unsigned long long)model_session.current().revision,
-      (unsigned long long)model_bus.epoch(),(unsigned long long)model_bus.current().revision,
-      d.snapshot.model_valid?"true":"false",unsigned(d.snapshot.state),
-      mx5_dr_result_name(d.result),N::pipeline_result_name(d.status.result),d.status.uncertainties,
-      (unsigned long long)d.status.events,(unsigned long long)d.status.intervals,
-      (unsigned long long)d.status.resets,(unsigned long long)d.status.rejected,
-      (unsigned long long)drain_calls,
-      (unsigned long long)d.snapshot.frontier_ns,lat,lon,heading,speed,error,
-      d.snapshot.stopped?"true":"false",navigation.calibration().active_zero,
-      (unsigned long long)navigation.calibration().calibration_version,
-      navigation.wheel_calibration().active_scale,
-      (unsigned long long)navigation.wheel_calibration().calibration_version,encoded?"true":"false",preview);
-  if(formatted>0 && size_t(formatted)<sizeof line)j.line(line);else j.fail();
 }
 
 void journal_assist(Journal& j,const mx5::runtime::AssistStatus& s,uint64_t now) {
@@ -1839,7 +1785,6 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     if(lds_sideband::format_status(line,sizeof line,opened?"opened":"unavailable",diagnostic))j.line(line);
   }
   N::Pipeline navigation;
-  N::GpsHoldout holdout;
   N::MotionReceiver motion;
   mx5::runtime::ModelSession model_session;
   // Design decision 6: only a KNOWN decline (third-party session shim)
@@ -1873,8 +1818,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     else snprintf(side_state,sizeof side_state,"unavailable:%d",errno);
   }
   bool shadow=capture && hook_installed &&
-      navigation.init_model(model,mx5_dr_default_config(),nav_context,true,true,beta_requested) &&
-      holdout.init_model(model,mx5_dr_default_config(),nav_context);
+      navigation.init_model(model,mx5_dr_default_config(),nav_context,true,true,beta_requested);
   const bool beta_core=shadow && beta_requested && navigation.enable_beta(mx5::runtime::beta_profile_tunnel());
   // Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
   // <root>/tunnels-v1.bin is read once here and only read afterwards. The
@@ -2007,7 +1951,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         "{\"kind\":\"shadow_boot\",\"active\":%s,\"capture_active\":%s,\"domain\":\"model\","
         "\"source\":\"existing_vbs_vim_callback\",\"assist_ready\":false,"
         "\"motion_log_format\":\"motion_batch_v1\",\"motion_sampling\":false,"
-        "\"stationary_bias_model\":true,\"gps_holdout_model\":true,"
+        "\"stationary_bias_model\":true,"
         "\"gps_anchor_gate_model\":true,\"wheel_scale_model\":true,\"wheel_scale_learn\":%s,"
         "\"yaw_zero\":%.9g,\"yaw_rad_per_count\":%.9g,"
         "\"wheel_kmh_per_count\":%.9g,\"wheel_zero_kmh\":%.9g,"
@@ -2053,13 +1997,10 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     j.flush();
   }
   uint64_t last_flush = 0;
-  uint64_t last_shadow_log=0;
-  uint64_t last_calibration_log=0;
   uint64_t last_stop_check=0;
   uint64_t last_assist_log=0;
   uint64_t last_assist_unpaired=0;
   AssistState last_assist_state=ASSIST_WAITING_SOURCE;
-  uint64_t drain_calls=0;
   bool source_disabled=false;
   bool adapter_fault_reported=false;
   bool post_stop_watch=false;
@@ -2125,11 +2066,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         // capture.stop takes precedence: OBSERVE is already set; drop any
         // stored BETA candidate and record why.
         beta.disable(j,cutoff,"capture_stop");
-        if(shadow) {
-          navigation.reset(navigation.context());
-          holdout.reset(navigation.context(),N::HOLDOUT_CAPTURE_STOP);
-          journal_holdout(j,holdout,cutoff);
-        }
+        if(shadow)navigation.reset(navigation.context());
         shadow=false;
       } else if(beta.live() && disable_marker_present(root)) {
         // A same-boot disable-next-start request also ends BETA now; raw
@@ -2137,7 +2074,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         beta.disable(j,cutoff,"disable_next_start");
       }
     }
-    if(shadow)sync_model_boundaries(j,model_session,model_bus,navigation,holdout);
+    if(shadow)sync_model_boundaries(j,model_session,model_bus,navigation);
     if(associations && !stopping && !j.failed && !__sync_fetch_and_add(&audit_fault,0))
       associations->drain(cutoff);
     A::Observation o;
@@ -2178,7 +2115,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
           source.position(o,position_cutoff);
         }
         if(shadow && !__sync_fetch_and_add(&audit_fault,0)) {
-          sync_model_boundaries(j,model_session,model_bus,navigation,holdout);
+          sync_model_boundaries(j,model_session,model_bus,navigation);
           const char* reason=model_session.reject(o);
           if(!reason)reason=model_bus.reject(o);
           if(reason)rejected_model_position(j,o,reason,model_session,model_bus);
@@ -2186,7 +2123,6 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
             const uint64_t resets=navigation.status().resets;
             navigation.enqueue_position(o);
             journal_pipeline_reset(j,navigation,resets,"position",o.mono_ns,0,0,o.call_sequence);
-            holdout.enqueue_position(o);
           }
         }
         beta.position(j,o,clock_ns(0));
@@ -2221,15 +2157,13 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     }
     if(shadow && (j.failed || __sync_fetch_and_add(&audit_fault,0))) {
           navigation.reset(navigation.context());
-          holdout.reset(navigation.context(),N::HOLDOUT_AUDIT_RESET);
-          journal_holdout(j,holdout,now);
           j.line("{\"kind\":\"shadow_disabled\",\"reason\":\"audit_fault\",\"assist_ready\":false}");
           shadow=false; // Permanent for this worker, even if a fault flag changes.
     }
     if(lds.active()&&!j.failed)drain_lds(j,lds,source_disabled?0:&source);
-    if(shadow)sync_model_boundaries(j,model_session,model_bus,navigation,holdout);
+    if(shadow)sync_model_boundaries(j,model_session,model_bus,navigation);
     const bool bus_boundary=model_bus.since_ns()>model_session.since_ns();
-    if(capture && !j.failed)drain_motion(j,motion_batch,motion,navigation,holdout,
+    if(capture && !j.failed)drain_motion(j,motion_batch,motion,navigation,
         shadow && model_session.available() && model_bus.available(),
         bus_boundary?model_bus.since_ns():model_session.since_ns(),bus_boundary,
         g3.token_wanted() || (g3.active() && g3.garage())?&g3_watch:0);
@@ -2252,30 +2186,16 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     bool model_ticked=false;
     if(shadow && !j.failed && !__sync_fetch_and_add(&audit_fault,0) && model_tick.due(now)) {
         model_ticked=true;
-        sync_model_boundaries(j,model_session,model_bus,navigation,holdout);
+        sync_model_boundaries(j,model_session,model_bus,navigation);
         if(now>navigation.reorder_ns()) {
           const uint64_t resets=navigation.status().resets,watermark=now-navigation.reorder_ns();
           navigation.drain(watermark);
-          if(drain_calls!=UINT64_MAX)++drain_calls;
           journal_pipeline_reset(j,navigation,resets,"drain",watermark);
         }
-        if(now>navigation.reorder_ns())holdout.drain(now-navigation.reorder_ns());
         // A lifecycle can complete while this worker computes. A coherent
-        // recheck clears queued predictions before its next diagnostic snapshot.
-        sync_model_boundaries(j,model_session,model_bus,navigation,holdout);
+        // recheck clears queued predictions before BETA publishes from them.
+        sync_model_boundaries(j,model_session,model_bus,navigation);
         now=clock_ns(0);
-        journal_holdout(j,holdout,now);
-        if(now>=last_calibration_log && now-last_calibration_log>=1000000000ULL) {
-          last_calibration_log=now;
-          if(mx5::runtime::format_shadow_calibration(line,sizeof line,now,navigation.calibration(),
-              navigation.wheel_calibration(),N::anchor_gate_name(navigation.anchor_gate())))
-            j.line(line);
-          else j.fail();
-        }
-        if(now>=last_shadow_log && now-last_shadow_log>=100000000ULL) {
-          last_shadow_log=now;
-          journal_shadow(j,now,navigation,model_session,model_bus,drain_calls);
-        }
     }
     if(beta.live() && (model_ticked || !shadow)) {
       // BETA publication on the MODEL tick cadence, after the drain above.

@@ -133,9 +133,9 @@ LIMITATIONS = [
     "Endpoint server GUID is transport-specific, not the GetId bus ID; complete request keys do not establish LDS lineage or ASSIST qualification.",
     "An issue-time unique live session is ambient context, not request ownership or phone acceptance.",
     "SHADOW model diagnostics do not establish DR accuracy, ground truth, or ASSIST readiness.",
-    "Yaw/wheel calibration and GPS holdout differences are receipt-time MODEL hypotheses only.",
-    "Holdout journal structure cannot prove that GPS references were excluded from prediction inputs.",
-    "Holdout references match earlier raw rows within one trace group and recorded session; missing boot still leaves process identity unproven.",
+    "Yaw/wheel calibration and GPS holdout rows exist only in logs of workers before 2026-12-13; their differences are receipt-time MODEL hypotheses only.",
+    "Holdout journal structure (older logs) cannot prove that GPS references were excluded from prediction inputs.",
+    "Holdout references (older logs) match earlier raw rows within one trace group and recorded session; missing boot still leaves process identity unproven.",
     "Motion counts cover channel-accepted records; source measurement timing remains unknown.",
     "LDS attachments use six exact wire identifiers within one trace group and recorded session; body and clocks never substitute for identity.",
     "LDS field origins are observed cache assignments, not producer measurements, receiver quality, or ASSIST qualification; UID 0 is only a local account boundary.",
@@ -1730,6 +1730,8 @@ class Auditor:
             self.model_bus(row, source)
         elif kind in ("shadow_session", "shadow_position_rejected", "shadow_motion_excluded"):
             self.model_session(row, source)
+        # shadow, shadow_calibration and shadow_holdout rows: workers before
+        # 2026-12-13 only (the MODEL diagnostic and GPS holdout were removed).
         elif kind == "shadow_calibration":
             self.calibration(row, source)
         elif kind == "shadow_holdout":

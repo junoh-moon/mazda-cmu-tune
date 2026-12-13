@@ -60,11 +60,10 @@ void mx5dr_test_journal_end() {
 }
 }
 static int32_t unused_next(void *, A::VehicleData *) { return 0; }
-struct CadenceResult { unsigned late,holdout_late;uint64_t resets;std::vector<unsigned> drains; };
+struct CadenceResult { unsigned late;uint64_t resets;std::vector<unsigned> drains; };
 static CadenceResult cadence_case(unsigned mode,unsigned wheel_period,unsigned reverse_period) {
-  N::Pipeline navigation;N::GpsHoldout holdout;const mx5_dr_context context={1,1,1};
+  N::Pipeline navigation;const mx5_dr_context context={1,1,1};
   assert(navigation.init_model(N::research_model_profile(),mx5_dr_default_config(),context,true,true));
-  assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
   mx5::runtime::WorkerTick tick;CadenceResult result=CadenceResult();
   std::vector<N::RawEvent> pending;uint64_t sequence=0;
   unsigned wake_deadline=0,last_model=0;
@@ -82,20 +81,17 @@ static CadenceResult cadence_case(unsigned mode,unsigned wheel_period,unsigned r
     const bool woke=mode==0?ms%50==0:(!pending.empty()||ms>=wake_deadline);
     if(!woke)continue;
     for(size_t j=0;j<pending.size();++j) {
-      const N::PipelineResult a=navigation.enqueue_raw(pending[j]),b=holdout.enqueue_raw(pending[j]);
+      const N::PipelineResult a=navigation.enqueue_raw(pending[j]);
       if(a==N::PIPELINE_LATE)++result.late;
       else assert(a==N::PIPELINE_OK||a==N::PIPELINE_WAITING);
-      if(b==N::PIPELINE_LATE)++result.holdout_late;
-      else assert(b==N::PIPELINE_OK||b==N::PIPELINE_WAITING);
     }
     pending.clear();
     const bool due=mode==3?tick.due(now):(mode<2||result.drains.empty()||ms-last_model>=50);
     if(due) {
       last_model=ms;result.drains.push_back(ms);
-      navigation.drain(now-navigation.reorder_ns());holdout.drain(now-navigation.reorder_ns());
+      navigation.drain(now-navigation.reorder_ns());
     }
     wake_deadline=ms+(mode==3?tick.wait_ms(now):50);
-    N::HoldoutResult ignored;while(holdout.pop(&ignored)){}
   }
   result.resets=navigation.status().resets;return result;
 }
@@ -105,16 +101,16 @@ static void cadence_tests() {
     const CadenceResult every_input=cadence_case(1,wheel,5*wheel);
     const CadenceResult minimum_gate=cadence_case(2,wheel,5*wheel);
     const CadenceResult fixed=cadence_case(3,wheel,5*wheel);
-    assert(old.late==0&&old.holdout_late==0&&old.resets==0);
+    assert(old.late==0&&old.resets==0);
     // Warmup now retains open yaw windows even with these alternate wake
     // schedules. Keep the cadence regression independent of that old fault:
     // input-driven draining runs too often, and a minimum-only gate drifts.
-    assert(every_input.late==0&&every_input.holdout_late==0&&every_input.resets==0);
-    assert(minimum_gate.late==0&&minimum_gate.holdout_late==0&&minimum_gate.resets==0);
+    assert(every_input.late==0&&every_input.resets==0);
+    assert(minimum_gate.late==0&&minimum_gate.resets==0);
     assert(every_input.drains!=old.drains&&every_input.drains.size()>old.drains.size());
     if(wheel==20)
       assert(minimum_gate.drains!=old.drains&&minimum_gate.drains.size()<old.drains.size());
-    assert(fixed.late==0&&fixed.holdout_late==0&&fixed.resets==0);
+    assert(fixed.late==0&&fixed.resets==0);
     assert(fixed.drains==old.drains&&fixed.drains.size()==31);
   }
   puts("worker cadence: 150ms yaw, 10/20ms wheels; warmup survives all schedules, deadline preserves 31 drains");
@@ -148,16 +144,15 @@ static void receive_turn_tests(const char* root,const std::string& logs) {
   const mx5_dr_context context={1,1,1};
   for(unsigned mode=0;mode<4;++mode) {
     arm_test_mode();
-    N::Pipeline navigation;N::GpsHoldout holdout;
+    N::Pipeline navigation;
     assert(navigation.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
-    assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
     if(mode==1)audit_fault=1;
     // Each case reads its own rows: a small trace.0 would otherwise be
     // appended to by the next Journal (log retention, 2026-10-10).
     unlink((logs+"/trace.0.jsonl").c_str());
     {
       Journal j(root);mx5::runtime::MotionBatch batch;FakeReceiver receiver(3,true);
-      drain_motion(j,batch,receiver,navigation,holdout,mode!=2,mode==3?UINT64_MAX:0);j.flush();
+      drain_motion(j,batch,receiver,navigation,mode!=2,mode==3?UINT64_MAX:0);j.flush();
       assert(!j.failed && batch.empty() && receiver.calls==3);
       assert(navigation.status().events==(mode==0?2:0));
       assert(navigation.context().generation==(mode==0||mode==3?2:1));
@@ -177,9 +172,9 @@ static void receive_turn_tests(const char* root,const std::string& logs) {
     assert(batches==2 && rejected==1 && resets==1);
   }
   arm_test_mode();
-  N::Pipeline navigation;N::GpsHoldout holdout;
+  N::Pipeline navigation;
   Journal j(root);mx5::runtime::MotionBatch batch;FakeReceiver receiver(300);
-  drain_motion(j,batch,receiver,navigation,holdout,false);
+  drain_motion(j,batch,receiver,navigation,false);
   assert(receiver.calls==256 && batch.empty() && !j.failed);
 }
 // Synthetic receive clock: record k (seq k+1) was received by the producer
@@ -213,9 +208,8 @@ static void late_turn_tests(const char* root,const std::string& logs) {
   const uint64_t MS=1000000ULL;
   for(unsigned scenario=0;scenario<2;++scenario) {
     arm_test_mode();motion_late=MotionLate();
-    N::Pipeline navigation;N::GpsHoldout holdout;
+    N::Pipeline navigation;
     assert(navigation.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
-    assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
     // seq 1 read on time; seq 2..6 received every 20 ms, then read together
     // after the stall (scenario 0: ages 1500..1420 ms; scenario 1: ages
     // 2040, 2020, 2000, 1980, 1960 ms); seq 7..9 fresh after the stall.
@@ -226,7 +220,7 @@ static void late_turn_tests(const char* root,const std::string& logs) {
     unlink((logs+"/trace.0.jsonl").c_str()); // own rows only (small-boot reuse)
     {
       Journal j(root);mx5::runtime::MotionBatch batch;LateReceiver receiver(recv,read);
-      drain_motion(j,batch,receiver,navigation,holdout,true);j.flush();
+      drain_motion(j,batch,receiver,navigation,true);j.flush();
       assert(!j.failed && batch.empty() && receiver.calls==9);
       if(scenario==0) {
         // All 9 accepted, no reset, no rejection.
@@ -350,9 +344,8 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   drain_timing=&timing;
   N::MotionReceiver receiver;
   assert(receiver.open_channel(job.name));
-  N::Pipeline navigation;N::GpsHoldout holdout;const mx5_dr_context context={1,1,1};
+  N::Pipeline navigation;const mx5_dr_context context={1,1,1};
   assert(navigation.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
-  assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
   AgeReceiver ages={&receiver,&job,PT::MaxSample(DRAIN_BOUND_NS),0,0,0};
   PT::MaxSample max_turn(DRAIN_BOUND_NS);
   uint64_t writer_progress_held=0,stall_begin=0;
@@ -381,7 +374,7 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
     while(clock_ns(0)-begin<1800000000ULL || !job.done.load(std::memory_order_acquire) ||
           job.received.load(std::memory_order_acquire)<job.count) {
       const PT::ThreadClock::Stamp turn=receiver_clock.start();
-      drain_motion(j,batch,ages,navigation,holdout,true);
+      drain_motion(j,batch,ages,navigation,true);
       char row[96];snprintf(row,sizeof row,"{\"kind\":\"fixture\",\"n\":%u}",++turns);
       j.line(row);
       if(turn.wall-last_flush>=1000000000ULL) { last_flush=turn.wall;j.flush(); }
@@ -407,7 +400,7 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
       receiver.wait_for_input(50);
     }
     assert(pthread_join(thread,0)==0);
-    drain_motion(j,batch,ages,navigation,holdout,true);
+    drain_motion(j,batch,ages,navigation,true);
     mx5dr_test_journal_receipt_ns.store(0,std::memory_order_release);
     assert(writer_stall_released && !j.failed && j.writer->inject_stall_ns.load()==0);
   } // joins the writer: everything queued is written
@@ -935,12 +928,11 @@ static void writer_shutdown(const char* root,const std::string& logs) {
 static void pipeline_capacity_overflow(const char* root,const std::string& logs) {
   arm_test_mode();config.max_log_bytes=65536;
   unlink((logs+"/trace.0.jsonl").c_str()); // own rows only (small-boot reuse)
-  N::Pipeline navigation;N::GpsHoldout holdout;const mx5_dr_context context={1,1,1};
+  N::Pipeline navigation;const mx5_dr_context context={1,1,1};
   assert(navigation.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
-  assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
   {
     Journal j(root);mx5::runtime::MotionBatch batch;FakeReceiver receiver(140);
-    drain_motion(j,batch,receiver,navigation,holdout,true);j.flush();
+    drain_motion(j,batch,receiver,navigation,true);j.flush();
     assert(!j.failed && receiver.calls==140 && !audit_fault);
     assert(navigation.status().resets==1 && navigation.status().events==128+11);
   }
@@ -955,12 +947,11 @@ static void pipeline_capacity_overflow(const char* root,const std::string& logs)
 static void pipeline_fault_capture(const char* root,const std::string& logs) {
   arm_test_mode();config.max_log_bytes=65536;
   unlink((logs+"/trace.0.jsonl").c_str()); // own rows only (small-boot reuse)
-  N::Pipeline navigation;N::GpsHoldout holdout;const mx5_dr_context context={1,1,1};
+  N::Pipeline navigation;const mx5_dr_context context={1,1,1};
   assert(navigation.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
-  assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
   {
     Journal j(root);mx5::runtime::MotionBatch batch;FakeReceiver receiver(3,false,true);
-    drain_motion(j,batch,receiver,navigation,holdout,true);j.flush();
+    drain_motion(j,batch,receiver,navigation,true);j.flush();
     // A later good input overwrites the current result. Keep the earlier
     // actual reset reason and its exact raw input, without disabling capture.
     assert(navigation.status().resets==1 && navigation.status().result==N::PIPELINE_OK);

@@ -69,7 +69,6 @@ G13(열린 CONFIRMED 결함 0), G14(독립 검토 2라운드), G15(문서)는 �
   첫 시도는 간격, 훅 시각, 모델 리셋과 저장 행을 남깁니다. 통과하려면 한 시도에서
   정차 쓰기가 2,900 ms 이상 진행된 뒤 `wheels_moving`으로 rename에서 취소되어야
   합니다. `writer_busy` 취소는 이 호스트 재시도 조건에 해당하지 않습니다.
-- `worker-session-test destroy`가 경계 이전 READY 또는 holdout BEGIN 단언에 실패하면, 첫 시도의 `worker_session_pre_boundary_begin`과 `worker_session_pre_boundary_end` 사이를 확인하십시오. 합성 입력과 워커의 JSONL 행을 경계 탐색 구간 끝까지 기록합니다. 재시도가 통과해도 첫 시도의 행은 ARM 로그에 남습니다.
 - G10 soak의 짧은 부팅에서 종료 77(시간 단언 불확정)은 실패로 셉니다. 부하가 높았던 실행은 부하 기록과 함께 다시 실행합니다.
 
 ### 단계별 확인 사항

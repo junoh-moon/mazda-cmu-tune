@@ -489,7 +489,8 @@ private:
     void write_map(uint64_t now,const navigation::WheelEpisode& w,Sink sink,void* context) {
         const bool ran=w.chk_why!=navigation::TUNNEL_WHY_NO_FIX && w.chk_why!=navigation::TUNNEL_WHY_INPUT;
         char len[24],side[24],along[24],dh[24],kmh[24],age[24];
-        num(len,within(w.chk_len_m,999999.0),w.chk_near,"%.0f");num(side,within(w.chk_side_m,99999.9),w.chk_near);
+        // len: whole metres, the fraction dropped (499.9 m stays below 500).
+        num(len,floor(within(w.chk_len_m,999999.0)),w.chk_near,"%.0f");num(side,within(w.chk_side_m,99999.9),w.chk_near);
         num(along,within(w.chk_s_m,99999.9),w.chk_near);num(dh,within(w.chk_dh_deg,180.0),w.chk_near);
         num(kmh,within(w.chk_kmh,9999.9),ran);num(age,within(w.chk_age_s,9999.0)*1000.0,ran && w.chk_age_s>=0,"%.0f");
         char row[ROW_CAPACITY];

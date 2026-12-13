@@ -671,7 +671,14 @@ int main(int argc,char** argv) {
     const bool after_save_fault=std::string(argv[1])=="g3_after_save_fault";
     const bool after_save=std::string(argv[1])=="g3_after_save" || after_save_fault;
     if(after_save_fault)fail_closed_fsync.store(1);
-    const std::string scenario=(no_reverse||lag_on||ws_drive)?std::string("main"):
+    // tunnel_row (2026-12-13): the product's persistent profile with a tunnel
+    // of the map on the road. The drive of silence up to its GPS loss (the
+    // loss call is the last POSITION/SEND), 180 ms of motion, then SAVE LOGS:
+    // the map check ran after the worker's last copy of the outage, and its
+    // tunnel_map row must still be in the trace before capture_end.
+    const bool tunnel_row=std::string(argv[1])=="tunnel_row";
+    const std::string scenario=tunnel_row?std::string("silence"):
+                               (no_reverse||lag_on||ws_drive)?std::string("main"):
                                (ws_park||ws_g3)?std::string("g3_park"):
                                (cap_off||stale_diag)?std::string("budget"):
                                after_save?std::string("g3_garage"):std::string(argv[1]);
@@ -720,7 +727,9 @@ int main(int argc,char** argv) {
     if(cap_off) { const int fd=open((std::string(root)+"/acc-cap-off").c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0);close(fd); }
     // The tunnel map of this boot as the shadow_boot row records it: no file
     // (every other scenario), the owner marker, an unusable file, and a usable
-    // one (one 800 m chain at 0 N 0 E, far from every drive here: no lock).
+    // one (one 800 m chain at 0 N 0 E, far from every drive here: no lock;
+    // tunnel_row: the chain runs north from 100 m into the drive, so the last
+    // fix before the loss, 110 m in, is 10 m past its portal).
     const char* tunnel_want=",\"tunnel_map\":\"missing\",\"vim_side_channel\":";
     if(cap_off) {
         const int fd=open((std::string(root)+"/"+mx5::runtime::TUNNEL_MAP_OFF_NAME).c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
@@ -731,7 +740,8 @@ int main(int argc,char** argv) {
         const float length=800.0f;
         const uint32_t head[4]={2,1,2,0},first=0,reserved=0;
         const uint16_t count_flags[2]={2,1};
-        const int32_t bounds[4]={0,72350,0,0},points[4]={0,0,72350,0};
+        const int32_t lat0=tunnel_row?350008983:0,lon0=tunnel_row?1350000000:0;
+        const int32_t bounds[4]={lat0,lat0+72350,lon0,lon0},points[4]={lat0,lon0,lat0+72350,lon0};
         std::string image(usable?"MX5TUN02":"MX5TUN01");
         image.append(reinterpret_cast<const char*>(head),sizeof head);
         image.append(reinterpret_cast<const char*>(&first),4);
@@ -836,7 +846,7 @@ int main(int argc,char** argv) {
     // Startup-only fixture injection, as loader_enabled()/bootstrap set them.
     config.mode=5;config.valid=true;config.max_log_bytes=41943040;config.max_log_files=1;
     // g3_send scenarios: the product's persistent profile (writer thread, quiet filter).
-    if(g3_send_case)config.log_profile=mx5::runtime::LOG_PROFILE_PERSISTENT;
+    if(g3_send_case || tunnel_row)config.log_profile=mx5::runtime::LOG_PROFILE_PERSISTENT;
     hook_installed=true;boot_result="ok";
     install_report.sessions_declined=true;install_report.declined_stage=3;
     A::Options options=product_options();
@@ -874,7 +884,7 @@ int main(int argc,char** argv) {
             if(line.find("\"kind\":\"shadow_boot\"")!=std::string::npos) {
                 if(line.find(tunnel_want)!=std::string::npos)tunnel=true;
                 // (The g3_send scenarios run the persistent profile, which binds it.)
-                if(line.find(",\"vim_side_channel\":\"not_persistent\"}")!=std::string::npos || g3_send_case)side=true;
+                if(line.find(",\"vim_side_channel\":\"not_persistent\"}")!=std::string::npos || g3_send_case || tunnel_row)side=true;
                 // The tunnel reporting ceiling of this boot (0: acc-cap-off).
                 if(line.find(cap_off?",\"acc_cap_m\":0,":",\"acc_cap_m\":25,")!=std::string::npos)cap=true;
             }
@@ -1014,7 +1024,7 @@ int main(int argc,char** argv) {
     const unsigned scenario_end=scenario=="budget"?20000:scenario=="main"?9600:
                                 (scenario=="reverse_reset"||scenario=="reverse_reset_nogap")?9600:
                                 scenario=="nofix_rearm"?17000:lost_gap?gap_end+14400:
-                                scenario=="cadence_gap_speed"?16000:g3_park?park_watchdog_ms:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?125000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
+                                scenario=="cadence_gap_speed"?16000:g3_park?park_watchdog_ms:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?125000:scenario=="g3_fault"?66000:g3_send_case?14000:tunnel_row?3380:6400;
     const unsigned pre_ms=pre_session_scenario(scenario)?PRE_SESSION_MS:0;
     const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0)+pre_ms;
     // The product sees an authored 20 ms step after each offer and worker
@@ -1116,7 +1126,7 @@ int main(int argc,char** argv) {
           (!release_fsync || (g3_hold_release_ms && ms<g3_hold_release_ms+2000))));
         ms+=20) {
         const uint64_t due=start+uint64_t(ms)*1000000ULL;
-        if(!paced || g3_send_case)until(due);
+        if(!paced || g3_send_case || tunnel_row)until(due);
         // S125k diagnostics (test-side only): the store thread's state at each
         // authored step; printed only when it changes.
         if(hold_fsync) {
@@ -1552,7 +1562,7 @@ int main(int argc,char** argv) {
         assert(late==0 && rejected==0 &&
                "healthy delayed drive must have no late or rejected motion");
     }
-    if(g3_send_case)stepped_end();
+    if(g3_send_case || tunnel_row)stepped_end();
     // capture.stop takes precedence: the adapter returns to OBSERVE.
     const uint64_t stop_begin=clock_ns(0);
     PT::ThreadClock::Stamp stop_started=PT::ThreadClock::Stamp();
@@ -1602,7 +1612,7 @@ int main(int argc,char** argv) {
         exit_watchdog.tv_sec+=30;
         assert(!pthread_timedjoin_np(worker_thread,0,&exit_watchdog) &&
                "G3 worker must exit while fsync is held");
-    } else if(paced && !g3_send_case) {
+    } else if(paced && !g3_send_case && !tunnel_row) {
         const uint64_t cutoff=stop_begin+1000000000ULL;
         stepped_set(cutoff);
         // Once capture.done is durable, advance from cutoff at wall-clock
@@ -1649,6 +1659,33 @@ int main(int argc,char** argv) {
         timing_inconclusive=verdict==PT::INCONCLUSIVE;
     }
     assert(A::mode()==A::OBSERVE);
+    if(tunnel_row) {
+        // One check row of outage 1, a lock on the 800 m chain, although no
+        // POSITION or SEND followed the loss call before the stop.
+        unsigned checks=0;std::string row;
+        for(int k=2;k>=0;--k) {
+            std::ifstream f((logs+"/trace."+char('0'+k)+".jsonl").c_str());std::string l;
+            while(std::getline(f,l))if(l.find("{\"kind\":\"tunnel_map\"")==0) { ++checks;row=l; }
+        }
+        printf("tunnel_row: %u tunnel_map rows; last: %s\n",checks,row.c_str());
+        assert(checks==1 && row.find(",\"ev\":\"lock\",\"out\":1,")!=std::string::npos &&
+               row.find(",\"cand\":1,\"why\":\"match\",\"len\":800,")!=std::string::npos &&
+               "the tunnel map check of the last GPS loss must reach the trace at SAVE LOGS");
+        // Cleanup: every file the worker wrote below logs, then the tree.
+        DIR* d=opendir(logs.c_str());assert(d);
+        for(struct dirent* e;(e=readdir(d));) {
+            const std::string name=e->d_name;if(name=="." || name=="..")continue;
+            const std::string path=logs+"/"+name;
+            if(rmdir(path.c_str()))unlink(path.c_str());
+        }
+        closedir(d);
+        unlink((std::string(root)+"/tunnels-v1.bin").c_str());
+        unlink(lag_marker.c_str());unlink(ws_marker.c_str());
+        assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
+        if(stepped_motion_result(sequence))return 77;
+        puts("tunnel_map row at SAVE LOGS runtime check passed");
+        return 0;
+    }
     if(g3_send_case) {
         // The bearing gate never outlives the worker.
         assert(!A::bearing_overlay());

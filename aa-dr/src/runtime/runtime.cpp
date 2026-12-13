@@ -2278,6 +2278,11 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       lds_sideband::Diagnostic diagnostic=lds_sideband::Diagnostic();
       diagnostic.received_ns=clock_ns(0);
       if(lds_sideband::format_status(line,sizeof line,"closed",diagnostic))j.line(line);
+      // The record rows see the newest GPS outage once more: the pipeline
+      // works on a POSITION after the worker has journaled it, so without a
+      // later POSITION or SEND the tunnel map check of the last GPS loss
+      // would miss the trace. One copy at the stop; capture_end flushes it.
+      if(j.filter)j.filter->set_wheel_episode(navigation.wheel_episode());
       if(drain_capture_tail(j)) {
         if(assist)journal_assist(j,assist->status(),clock_ns(0));
         finish_capture(j,boot_id,cutoff,clock_ns(0),&source);

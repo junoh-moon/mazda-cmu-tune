@@ -395,6 +395,17 @@ static void tunnel_map_rows() {
                has(m[1],(std::string("\"why\":\"")+names[c]+"\",\"rel_ms\":700}").c_str()));
         e.motion(1.0);
     }
+    // The length is cut to whole metres, never rounded up: a 499.9 m tunnel
+    // stays in the 300-499 m class of the analyzer, a 500.0 m one is outside.
+    for(unsigned k=0;k<90;++k)e.motion(1.0);   // the row limit refills (one row per 30 s)
+    for(unsigned c=0;c<2;++c) {
+        out.clear();
+        w=checked(e.t,8+c,N::TUNNEL_WHY_MATCH);w.map=true;w.chk_near=true;w.chk_cand=1;w.chk_len_m=c?500.0f:499.9f;
+        e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,90.0,10.0,20000);e.motion(1.0);
+        m=rows("tunnel_map");
+        assert(m.size()==1 && has(m[0],c?"\"why\":\"match\",\"len\":500,":"\"why\":\"match\",\"len\":499,"));
+        e.fix();e.motion(1.0);
+    }
     // Every other row of the same drive is the same with and without a check.
     std::vector<std::string> plain,with;
     for(unsigned c=0;c<2;++c) {

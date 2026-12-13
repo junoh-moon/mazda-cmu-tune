@@ -31,6 +31,12 @@
 //    exit_jump (still schema 2) adds optional map_* and sens_* keys when a
 //    tunnel chain was locked in that outage; wheel_brg is then the
 //    sensor-only heading, not the steered one;
+//  * tunnel_map: what the tunnel centreline entry check of an outage saw
+//    (Pipeline::tunnel_lock, copied from the outage episode: no second map
+//    search): "lock" or "skip" with the reason, the candidate count and the
+//    values the gates compared; and one "release" row at the first release
+//    of a locked outage. At most two rows per outage. Nothing is written
+//    when no check ran (no map loaded: the shadow_boot row says why);
 //  * rec_drop: counts of the rows above that the gate refused (with the
 //    reason) or a rate limit suppressed, at most one row per 60 s.
 // Every row kind has a rate limit, so the worst case (GPS flapping every
@@ -52,7 +58,7 @@ namespace mx5 { namespace runtime {
 
 class DriveRecordLog {
 public:
-    enum Row { FIX1=0, EXIT=1, LEARN=2, DROP=3, ROWS=4 };
+    enum Row { FIX1=0, EXIT=1, LEARN=2, DROP=3, MAP=4, ROWS=5 };
     // Why a row was not written: the journal failed or is not current, no
     // writer thread (synchronous journal: rows never written from the
     // worker), the writer lags, its queue is above the limit.
@@ -67,10 +73,12 @@ public:
     static const uint64_t LEARN_W_NS=40*SEC, LEARN_SLACK_NS=3*SEC, LEARN_GAP_NS=2500*MS;
     static const uint64_t LEARN_PERIOD_NS=60*SEC, DROP_PERIOD_NS=60*SEC, DROP_RETRY_NS=SEC;
     // Rate limits (token buckets): refill period and burst per limited kind.
-    enum Limit { L_FIX1=0, L_EXIT=1, L_LOST=2, LIMITS=3 };
-    // fix1: the 1 Hz GPS rate with a burst for receipt jitter.
-    static uint64_t refill_ns(unsigned l) { return l==L_FIX1?SEC:60*SEC; }
-    static unsigned burst(unsigned l) { return l==L_FIX1?8:3; }
+    enum Limit { L_FIX1=0, L_EXIT=1, L_LOST=2, L_MAP=3, LIMITS=4 };
+    // fix1: the 1 Hz GPS rate with a burst for receipt jitter. tunnel_map: two
+    // rows per outage, so a road with one tunnel after another (six within
+    // five minutes) keeps every row.
+    static uint64_t refill_ns(unsigned l) { return l==L_FIX1?SEC:l==L_MAP?30*SEC:60*SEC; }
+    static unsigned burst(unsigned l) { return l==L_FIX1||l==L_MAP?8:3; }
     static const size_t ROW_CAPACITY=1024;
     static double moving_kmh() { return 5.0; }
     static double learn_kmh() { return 10.0; }
@@ -90,11 +98,13 @@ public:
     // values and the exit_jump key it adds are written only where the row
     // stays within these lengths (every row of a real drive: a fix1 row with
     // them is about 130 bytes), so the worst case is the same.
-    static size_t max_row_bytes(unsigned r) { return r==FIX1?187:r==EXIT?930:360; }
+    // tunnel_map (2026-12-13): at most 128 rows an hour of at most 240 bytes.
+    static size_t max_row_bytes(unsigned r) { return r==FIX1?187:r==EXIT?930:r==MAP?240:360; }
     static double worst_case_bytes_per_hour() {
         double rows[LIMITS];
         for(unsigned l=0;l<LIMITS;++l)rows[l]=3600.0*SEC/double(refill_ns(l))+burst(l);
         return rows[L_FIX1]*max_row_bytes(FIX1)+rows[L_EXIT]*max_row_bytes(EXIT)+rows[L_LOST]*max_row_bytes(LEARN)+
+               rows[L_MAP]*max_row_bytes(MAP)+
                (3600.0*SEC/LEARN_PERIOD_NS+1)*max_row_bytes(LEARN)+(3600.0*SEC/DROP_PERIOD_NS+1)*max_row_bytes(DROP);
     }
 
@@ -106,6 +116,7 @@ public:
         pending_=Pending();ep_=Episode();episodes_=0;sent_=Sent();
         have_cls_=false;last_cls_=0;have_key_=false;memset(&key_,0,sizeof key_);
         memset(&wheel_ep_,0,sizeof wheel_ep_);
+        map_seen_=0;map_released_=false;
         diag_seen_=false;zero_in_use_=2048.0;rad_per_count_=-0.000658615;
         for(unsigned l=0;l<LIMITS;++l) { tokens_[l]=burst(l)*1000ULL;refilled_[l]=0;rate_[l]=0; }
         for(unsigned r=0;r<ROWS;++r)drops_[r]=0;
@@ -115,14 +126,15 @@ public:
     // The yaw zero the BETA dead reckoning uses (journaled as "used").
     void set_zero_in_use(double counts) { zero_in_use_=counts; }
     // The pipeline's newest GPS outage (Pipeline::wheel_episode()), set by
-    // the worker before each observation/poll; read only by exit_jump.
+    // the worker before each observation/poll; read only by exit_jump and
+    // tunnel_map.
     void set_wheel_episode(const navigation::WheelEpisode& e) { wheel_ep_=e; }
     // Snapshot before POSITION: a resumed episode has no current withdrawal.
     void set_withdrawal(uint64_t when,const char* reason) { ep_.withdraw_ns=when;ep_.withdraw_reason=reason; }
     // The model's signed yaw scale (rad per count) for the rate correction.
     void set_model(const navigation::ModelProfile& m) { rad_per_count_=m.yaw_rad_per_count; }
     static const char* name(unsigned r) {
-        static const char* const names[]={"fix1","exit_jump","yaw_learn","rec_drop"};
+        static const char* const names[]={"fix1","exit_jump","yaw_learn","rec_drop","tunnel_map"};
         return r<ROWS?names[r]:"other";
     }
     static const char* gate_name(unsigned g) {
@@ -161,6 +173,7 @@ public:
     // reads this observation (-1: none); it may be one tick newer than the
     // send it is stored with.
     void observation(const adapter::Observation& o,double honest_m,uint64_t now,Sink sink,void* context) {
+        map_rows(now,sink,context);
         if(o.kind==adapter::Observation::SEND) { send(o,honest_m,now,sink,context);return; }
         if(o.kind!=adapter::Observation::POSITION)return;
         if(pending_.have)finish(now,sink,context);
@@ -211,6 +224,7 @@ public:
     }
     // Capture stop.
     void flush(uint64_t now,Sink sink,void* context) {
+        map_rows(now,sink,context);
         if(pending_.have)finish(now,sink,context);
         if(due_drops())write_drops(now,sink,context);
     }
@@ -450,6 +464,52 @@ private:
         if(!strcmp(why,"periodic") || l.have)last_learn_row_=t?t:1;
         if(n>0 && size_t(n)<sizeof row)emit(LEARN,row,sink,context);
     }
+    // tunnel_map: the entry check of a new outage, then the first release of
+    // a locked one. Two compares per call when nothing is new.
+    void map_rows(uint64_t now,Sink sink,void* context) {
+        const navigation::WheelEpisode& w=wheel_ep_;
+        if(!w.start_ns || w.chk_why==navigation::TUNNEL_WHY_UNCHECKED)return;
+        if(w.start_ns!=map_seen_) {
+            map_seen_=w.start_ns;map_released_=false;
+            if(allow(L_MAP,now))write_map(now,w,sink,context);else ++rate_[L_MAP];
+        }
+        if(w.map && w.map_rel!=navigation::TUNNEL_REL_NONE && !map_released_) {
+            map_released_=true;
+            if(allow(L_MAP,now))write_map_release(now,w,sink,context);else ++rate_[L_MAP];
+        }
+    }
+    static double within(double v,double limit) { return v>limit?limit:v<-limit?-limit:v; }
+    static const char* map_why(unsigned why) {
+        static const char* const names[]={"unchecked","match","no_fix","input","speed","age","no_chain","side",
+                                          "portal","heading","ambiguous","frame"};
+        return why<unsigned(navigation::TUNNEL_WHYS)?names[why]:"other";
+    }
+    // The values are null where the check never computed them: speed and age
+    // before the gates ran, the chain values without a candidate.
+    void write_map(uint64_t now,const navigation::WheelEpisode& w,Sink sink,void* context) {
+        const bool ran=w.chk_why!=navigation::TUNNEL_WHY_NO_FIX && w.chk_why!=navigation::TUNNEL_WHY_INPUT;
+        char len[24],side[24],along[24],dh[24],kmh[24],age[24];
+        num(len,within(w.chk_len_m,999999.0),w.chk_near,"%.0f");num(side,within(w.chk_side_m,99999.9),w.chk_near);
+        num(along,within(w.chk_s_m,99999.9),w.chk_near);num(dh,within(w.chk_dh_deg,180.0),w.chk_near);
+        num(kmh,within(w.chk_kmh,9999.9),ran);num(age,within(w.chk_age_s,9999.0)*1000.0,ran && w.chk_age_s>=0,"%.0f");
+        char row[ROW_CAPACITY];
+        const int n=snprintf(row,sizeof row,
+            "{\"kind\":\"tunnel_map\",\"schema\":1,\"mono_ns\":%llu,\"ev\":\"%s\",\"out\":%u,\"at_ms\":%llu,"
+            "\"cand\":%u,\"why\":\"%s\",\"len\":%s,\"side_m\":%s,\"s_m\":%s,\"dh\":%s,\"kmh\":%s,\"age_ms\":%s}",
+            (unsigned long long)now,w.chk_why==navigation::TUNNEL_WHY_MATCH?"lock":"skip",unsigned(w.outage),
+            (unsigned long long)(w.start_ns/MS),unsigned(w.chk_cand),map_why(w.chk_why),len,side,along,dh,kmh,age);
+        if(n>0 && size_t(n)<sizeof row)emit(MAP,row,sink,context);
+    }
+    void write_map_release(uint64_t now,const navigation::WheelEpisode& w,Sink sink,void* context) {
+        static const char* const rel[]={"none","yaw","end","rev"};
+        char row[ROW_CAPACITY];
+        const int n=snprintf(row,sizeof row,
+            "{\"kind\":\"tunnel_map\",\"schema\":1,\"mono_ns\":%llu,\"ev\":\"release\",\"out\":%u,\"at_ms\":%llu,"
+            "\"why\":\"%s\",\"rel_ms\":%llu}",
+            (unsigned long long)now,unsigned(w.outage),(unsigned long long)(w.start_ns/MS),rel[w.map_rel<4?w.map_rel:0],
+            (unsigned long long)(w.map_rel_ns>w.start_ns?(w.map_rel_ns-w.start_ns)/MS:0));
+        if(n>0 && size_t(n)<sizeof row)emit(MAP,row,sink,context);
+    }
     void finish(uint64_t now,Sink sink,void* context) {
         const Pending p=pending_;pending_=Pending();
         if(p.exit) {
@@ -619,19 +679,24 @@ private:
     }
     static const char* b(bool v) { return v?"true":"false"; }
     bool due_drops() const {
-        for(unsigned r=0;r<ROWS-1;++r)if(drops_[r])return true;
+        for(unsigned r=0;r<ROWS;++r)if(r!=DROP && drops_[r])return true;
         for(unsigned l=0;l<LIMITS;++l)if(rate_[l])return true;
         return false;
     }
     void write_drops(uint64_t now,Sink sink,void* context) {
+        // The tunnel_map counts are written only when one is not zero, so a
+        // row without them reads as before.
+        char mk[64];mk[0]=0;
+        if(drops_[MAP] || rate_[L_MAP])snprintf(mk,sizeof mk,",\"tunnel_map\":%llu,\"map_rate\":%llu",
+                                                (unsigned long long)drops_[MAP],(unsigned long long)rate_[L_MAP]);
         char row[ROW_CAPACITY];
         const int n=snprintf(row,sizeof row,
             "{\"kind\":\"rec_drop\",\"schema\":1,\"mono_ns\":%llu,\"fix1\":%llu,\"exit_jump\":%llu,"
-            "\"yaw_learn\":%llu,\"rec_drop\":%llu,\"fix1_rate\":%llu,\"exit_rate\":%llu,\"lost_rate\":%llu,"
+            "\"yaw_learn\":%llu,\"rec_drop\":%llu,\"fix1_rate\":%llu,\"exit_rate\":%llu,\"lost_rate\":%llu%s,"
             "\"why\":{\"journal\":%llu,\"no_writer\":%llu,\"lag\":%llu,\"queue\":%llu}}",
             (unsigned long long)now,(unsigned long long)drops_[FIX1],(unsigned long long)drops_[EXIT],
             (unsigned long long)drops_[LEARN],(unsigned long long)drops_[DROP],(unsigned long long)rate_[L_FIX1],
-            (unsigned long long)rate_[L_EXIT],(unsigned long long)rate_[L_LOST],
+            (unsigned long long)rate_[L_EXIT],(unsigned long long)rate_[L_LOST],mk,
             (unsigned long long)why_[GATE_JOURNAL],(unsigned long long)why_[GATE_NO_WRITER],
             (unsigned long long)why_[GATE_LAG],(unsigned long long)why_[GATE_QUEUE]);
         // A written row resets the counts and waits DROP_PERIOD_NS; a refused
@@ -656,6 +721,7 @@ private:
     bool diag_seen_;
     double zero_in_use_,rad_per_count_;
     navigation::WheelEpisode wheel_ep_;
+    uint64_t map_seen_; bool map_released_;   // the outage start whose tunnel_map rows are written
     uint64_t tokens_[LIMITS],refilled_[LIMITS],rate_[LIMITS];
     uint64_t drops_[ROWS],why_[GATES],next_drop_;
 };

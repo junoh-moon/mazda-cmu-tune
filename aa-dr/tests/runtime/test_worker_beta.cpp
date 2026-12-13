@@ -718,6 +718,33 @@ int main(int argc,char** argv) {
     const std::string logs=std::string(root)+"/logs";
     assert(!mkdir(logs.c_str(),0700));
     if(cap_off) { const int fd=open((std::string(root)+"/acc-cap-off").c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0);close(fd); }
+    // The tunnel map of this boot as the shadow_boot row records it: no file
+    // (every other scenario), the owner marker, an unusable file, and a usable
+    // one (one 800 m chain at 0 N 0 E, far from every drive here: no lock).
+    const char* tunnel_want=",\"tunnel_map\":\"missing\",\"vim_side_channel\":";
+    if(cap_off) {
+        const int fd=open((std::string(root)+"/"+mx5::runtime::TUNNEL_MAP_OFF_NAME).c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+        assert(fd>=0);close(fd);
+        tunnel_want=",\"tunnel_map\":\"off\",\"vim_side_channel\":";
+    } else if(scenario=="nofix" || scenario=="silence") {
+        const bool usable=scenario=="silence";
+        const float length=800.0f;
+        const uint32_t head[4]={2,1,2,0},first=0,reserved=0;
+        const uint16_t count_flags[2]={2,1};
+        const int32_t bounds[4]={0,72350,0,0},points[4]={0,0,72350,0};
+        std::string image(usable?"MX5TUN02":"MX5TUN01");
+        image.append(reinterpret_cast<const char*>(head),sizeof head);
+        image.append(reinterpret_cast<const char*>(&first),4);
+        image.append(reinterpret_cast<const char*>(count_flags),4);
+        image.append(reinterpret_cast<const char*>(&length),4);
+        image.append(reinterpret_cast<const char*>(bounds),sizeof bounds);
+        image.append(reinterpret_cast<const char*>(&reserved),4);
+        image.append(reinterpret_cast<const char*>(points),sizeof points);
+        const int fd=open((std::string(root)+"/tunnels-v1.bin").c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+        assert(fd>=0 && write(fd,image.data(),image.size())==ssize_t(image.size()));close(fd);
+        tunnel_want=usable?",\"tunnel_map\":\"loaded\",\"tunnel_chains\":1,\"tunnel_min_m\":800,\"vim_side_channel\":"
+                          :",\"tunnel_map\":\"invalid\",\"vim_side_channel\":";
+    }
     const std::string lag_marker=std::string(root)+"/"+mx5::runtime::GPS_LAG_OFF_NAME;
     if(!lag_on) { const int fd=open(lag_marker.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0);close(fd); }
     const std::string ws_marker=std::string(root)+"/"+mx5::runtime::WHEEL_SCALE_OFF_NAME;
@@ -842,15 +869,16 @@ int main(int argc,char** argv) {
     assert(wait_worker_ready(logs)); // The declined fence admits MODEL input.
     {
         // The full profile binds no VIM side channel (log-only, persistent profile only).
-        std::ifstream g((logs+"/trace.0.jsonl").c_str());std::string line;bool side=false,cap=false;
+        std::ifstream g((logs+"/trace.0.jsonl").c_str());std::string line;bool side=false,cap=false,tunnel=false;
         while(std::getline(g,line))
             if(line.find("\"kind\":\"shadow_boot\"")!=std::string::npos) {
+                if(line.find(tunnel_want)!=std::string::npos)tunnel=true;
                 // (The g3_send scenarios run the persistent profile, which binds it.)
                 if(line.find(",\"vim_side_channel\":\"not_persistent\"}")!=std::string::npos || g3_send_case)side=true;
                 // The tunnel reporting ceiling of this boot (0: acc-cap-off).
                 if(line.find(cap_off?",\"acc_cap_m\":0,":",\"acc_cap_m\":25,")!=std::string::npos)cap=true;
             }
-        assert(side && cap);
+        assert(side && cap && tunnel);
     }
     assert(A::mode()==A::BETA);
     N::MotionSender sender;assert(sender.open_channel(motion_channel));uint64_t sequence=0;
@@ -2679,6 +2707,8 @@ int main(int argc,char** argv) {
     unlink(ws_store.c_str());
     if(ws_park)unlink((std::string(root)+"/"+mx5::runtime::G3_OFF_NAME).c_str());
     if(cap_off)unlink((std::string(root)+"/acc-cap-off").c_str());
+    if(cap_off)unlink((std::string(root)+"/"+mx5::runtime::TUNNEL_MAP_OFF_NAME).c_str());
+    unlink((std::string(root)+"/tunnels-v1.bin").c_str());
     unlink(lag_marker.c_str());unlink(ws_marker.c_str());
     if(stale_diag)unlink((std::string(root)+"/diag").c_str());
     if(garage_off)unlink((std::string(root)+"/"+mx5::runtime::G3_GARAGE_OFF_NAME).c_str());

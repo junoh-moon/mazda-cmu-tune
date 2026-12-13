@@ -1884,11 +1884,15 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     mx5::navigation::TunnelMap* map;
     ~TunnelMapOwner(){ mx5::navigation::tunnel_map_free(map); }
   } tunnel_map_owner={0};
+  // What became of the load, for the shadow_boot row only.
+  const char* tunnel_map_state=!beta_core?"no_beta":"off";
   if(beta_core && !mx5::runtime::tunnel_map_off_marker(root)) {
     char tunnel_path[512];
     const int tn=snprintf(tunnel_path,sizeof tunnel_path,"%s/tunnels-v1.bin",root);
+    int why=mx5::navigation::TUNNEL_MAP_INVALID;
     if(tn>0&&size_t(tn)<sizeof tunnel_path)
-      tunnel_map_owner.map=mx5::navigation::tunnel_map_load(tunnel_path);
+      tunnel_map_owner.map=mx5::navigation::tunnel_map_load(tunnel_path,&why);
+    tunnel_map_state=tunnel_map_owner.map?"loaded":why==mx5::navigation::TUNNEL_MAP_MISSING?"missing":"invalid";
   }
   navigation.set_tunnel_map(tunnel_map_owner.map);
   // Low-speed gyro owner marker (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md), read once.
@@ -2002,6 +2006,16 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     snprintf(g3_fields+used,sizeof g3_fields-used,",\"acc_cap_m\":%.4g,\"gps_lag_shift\":%s",
              beta.profile().tunnel_report_cap_m,position_shift?"true":"false");
   }
+  // The tunnel map of this boot: off (owner marker), missing, invalid or
+  // loaded, then with its chain count and its shortest chain (whole metres:
+  // the length floor the file was built with is not stored in it).
+  char tunnel_fields[96]="";
+  if(beta_requested) {
+    const int used=snprintf(tunnel_fields,sizeof tunnel_fields,",\"tunnel_map\":\"%s\"",tunnel_map_state);
+    if(tunnel_map_owner.map && used>0)
+      snprintf(tunnel_fields+used,sizeof tunnel_fields-size_t(used),",\"tunnel_chains\":%u,\"tunnel_min_m\":%u",
+               unsigned(tunnel_map_owner.map->nchains),unsigned(tunnel_map_owner.map->shortest_m));
+  }
   if(config.mode==4 || beta_requested) {
     snprintf(line,sizeof line,
         "{\"kind\":\"shadow_boot\",\"active\":%s,\"capture_active\":%s,\"domain\":\"model\","
@@ -2011,12 +2025,12 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         "\"gps_anchor_gate_model\":true,\"wheel_scale_model\":true,\"wheel_scale_learn\":%s,"
         "\"yaw_zero\":%.9g,\"yaw_rad_per_count\":%.9g,"
         "\"wheel_kmh_per_count\":%.9g,\"wheel_zero_kmh\":%.9g,"
-        "\"reverse_forward\":%d,\"reverse_reverse\":%d,\"reorder_ns\":%llu%s,\"vim_side_channel\":\"%s\"}",
+        "\"reverse_forward\":%d,\"reverse_reverse\":%d,\"reorder_ns\":%llu%s%s,\"vim_side_channel\":\"%s\"}",
         shadow?"true":"false",capture?"true":"false",wheel_scale?"true":"false",
         model.yaw_zero,model.yaw_rad_per_count,
         model.wheel_kmh_per_count,model.wheel_zero_kmh,
         model.reverse_forward_value,model.reverse_reverse_value,
-        (unsigned long long)model.reorder_ns,g3_fields,side_state);
+        (unsigned long long)model.reorder_ns,g3_fields,tunnel_fields,side_state);
     j.line(line);j.flush();
   }
   if(beta_requested) {

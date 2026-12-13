@@ -465,6 +465,115 @@ void load_failure_cases(const char* root) {
     assert(!N::tunnel_map_load(0));
 }
 
+// The record-only outputs (2026-12-13): why a load failed, the shortest stored
+// chain, and what one entry search saw. The match result is the same with and
+// without the info pointer.
+bool same_match(const N::TunnelMap* m, const Fix& fx, double course, double kmh, double age,
+                N::TunnelMatchInfo* info) {
+    N::TunnelMatch plain = N::TunnelMatch(), with = N::TunnelMatch();
+    const bool a = N::tunnel_map_match(m, fx.lat, fx.lon, course, kmh, age, &plain);
+    const bool b = N::tunnel_map_match(m, fx.lat, fx.lon, course, kmh, age, &with, info);
+    assert(a == b);
+    if (a) {
+        assert(plain.chain_index == with.chain_index && plain.s_m == with.s_m &&
+               plain.lateral_m == with.lateral_m && plain.dh_deg == with.dh_deg);
+        assert(info->why == N::TUNNEL_WHY_MATCH && info->near && info->lateral_m == with.lateral_m &&
+               info->s_m == with.s_m && info->dh_deg == with.dh_deg &&
+               info->length_m == m->chains[with.chain_index].length_m);
+    } else {
+        assert(info->why != N::TUNNEL_WHY_MATCH && info->why != N::TUNNEL_WHY_UNCHECKED);
+    }
+    return a;
+}
+
+void record_info_cases(const char* root) {
+    char path[512];
+    path_join(path, sizeof path, root, "info.bin");
+    const double mLon = N::tunnel_map_m_per_deg_lon(START_LAT);
+    // 800 m due north at the origin; 200 m due north 40 m west of it (below
+    // the minimum length: never a candidate); 400 m due north 2 km east; a
+    // decoy 5 km north.
+    const ChainSpec spec[4] = {
+        {START_LAT, START_LON, 800.0, 0.0, 800.0f},
+        {START_LAT, START_LON - 40.0 / mLon, 200.0, 0.0, 200.0f},
+        {START_LAT, START_LON + 2000.0 / mLon, 400.0, 0.0, 400.0f},
+        {START_LAT + 5.0e-2, START_LON, 800.0, 0.0, 800.0f},
+    };
+    write_db(path, spec, 4);
+    int why = -1;
+    N::TunnelMap* m = N::tunnel_map_load(path, &why);
+    assert(m && why == N::TUNNEL_MAP_LOADED && m->nchains == 4 && fabs(m->shortest_m - 200.0f) < 0.01f);
+
+    N::TunnelMatchInfo info;
+    // The match: the matched chain's values.
+    assert(same_match(m, fix_at(0.0, 5.0), 0.0, 50.0, 0.5, &info));
+    assert(info.candidates == 1 && fabs(info.lateral_m - 5.0) < 0.5 && fabs(info.s_m) < 1.0 &&
+           fabs(info.dh_deg) < 1.0 && info.length_m == 800.0);
+    // A 300-499 m chain matches and says its length.
+    assert(same_match(m, fix_at(10.0, 2003.0), 0.0, 50.0, 0.5, &info));
+    assert(info.candidates == 1 && info.length_m == 400.0 && fabs(info.s_m - 10.0) < 0.5);
+    // Each gate of the nearest candidate, with the value it compared.
+    assert(!same_match(m, fix_at(0.0, 20.0), 0.0, 50.0, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_SIDE && info.candidates == 1 && info.near && fabs(info.lateral_m - 20.0) < 0.5);
+    assert(!same_match(m, fix_at(170.0, 0.0), 0.0, 50.0, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_PORTAL && info.candidates == 1 && fabs(info.s_m - 170.0) < 0.5 &&
+           info.lateral_m < 1.0);
+    assert(!same_match(m, fix_at(0.0, 5.0), 45.0, 50.0, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_HEADING && fabs(info.dh_deg - 45.0) < 1.0 && fabs(info.lateral_m - 5.0) < 0.5);
+    // The 400 m chain ends its window at length - 100 m = 300 m > 150 m; at
+    // s = 160 m the portal gate rejects it.
+    assert(!same_match(m, fix_at(160.0, 2000.0), 0.0, 50.0, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_PORTAL && info.length_m == 400.0);
+    // The 200 m chain is no candidate: 40 m west the only candidate is the
+    // 800 m chain 40 m away, not the short one under the fix.
+    assert(!same_match(m, fix_at(0.0, -40.0), 0.0, 50.0, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_SIDE && info.candidates == 1 && fabs(info.lateral_m - 40.0) < 0.5 &&
+           info.length_m == 800.0);
+    // No chain near the fix.
+    assert(!same_match(m, fix_at(0.0, 900.0), 0.0, 50.0, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_NO_CHAIN && info.candidates == 0 && !info.near);
+    // The gates before the search: speed first, then age; bad numbers.
+    assert(!same_match(m, fix_at(0.0, 5.0), 0.0, 4.9, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_SPEED && info.candidates == 0 && !info.near);
+    assert(!same_match(m, fix_at(0.0, 5.0), 0.0, 4.9, 3.0, &info));
+    assert(info.why == N::TUNNEL_WHY_SPEED);
+    assert(!same_match(m, fix_at(0.0, 5.0), 0.0, 50.0, 2.1, &info));
+    assert(info.why == N::TUNNEL_WHY_AGE);
+    assert(!same_match(m, fix_at(0.0, 5.0), 0.0, 50.0, -1.0, &info));
+    assert(info.why == N::TUNNEL_WHY_AGE);
+    assert(!same_match(m, fix_at(0.0, 5.0), NAN, 50.0, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_INPUT);
+    assert(!N::tunnel_map_match(0, START_LAT, START_LON, 0.0, 50.0, 0.5, 0, &info));
+    assert(info.why == N::TUNNEL_WHY_INPUT && info.candidates == 0);
+    N::tunnel_map_free(m);
+
+    // Two coincident chains: ambiguous, with both counted.
+    ChainSpec twin[2];
+    twin[0] = spec[0];
+    twin[1] = spec[0];
+    write_db(path, twin, 2);
+    m = N::tunnel_map_load(path, &why);
+    assert(m && why == N::TUNNEL_MAP_LOADED && m->shortest_m == 800.0f);
+    assert(!same_match(m, fix_at(0.0, 5.0), 0.0, 50.0, 0.5, &info));
+    assert(info.why == N::TUNNEL_WHY_AMBIGUOUS && info.candidates == 2 && info.near &&
+           fabs(info.lateral_m - 5.0) < 0.5);
+    N::tunnel_map_free(m);
+
+    // Load results: an unusable file, no file, no path.
+    const BadRecord valid = {0, 2, 1, 800.0f};
+    write_corrupt_db(path, "MX5TUN01", 2, 0, &valid, 1, 2);
+    why = -1;
+    assert(!N::tunnel_map_load(path, &why) && why == N::TUNNEL_MAP_INVALID);
+    assert(truncate(path, 10) == 0);
+    why = -1;
+    assert(!N::tunnel_map_load(path, &why) && why == N::TUNNEL_MAP_INVALID);
+    unlink(path);
+    why = -1;
+    assert(!N::tunnel_map_load(path, &why) && why == N::TUNNEL_MAP_MISSING);
+    why = -1;
+    assert(!N::tunnel_map_load(0, &why) && why == N::TUNNEL_MAP_MISSING);
+}
+
 void null_safety_cases() {
     N::TunnelMatch mt;
     assert(!N::tunnel_map_match(0, START_LAT, START_LON, 0.0, 50.0, 0.5, &mt));
@@ -558,6 +667,7 @@ int main() {
     min_length_cases(tmpl);
     load_failure_cases(tmpl);
     load_fuzz_cases(tmpl);
+    record_info_cases(tmpl);
     null_safety_cases();
     static const char* const kFiles[] = {
         "straight.bin", "curved.bin", "ambiguous.bin", "short.bin",

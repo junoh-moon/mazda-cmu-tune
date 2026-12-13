@@ -645,6 +645,7 @@ private:
     double ws_applied_=1.0;
     mx5_dr_core shadow_core_;
     WheelEpisode wheel_ep_;
+    uint32_t outages_=0;   // outages of this worker (record only: WheelEpisode::outage)
     // Tunnel centreline steering: the lock of the current outage (mode
     // TUNNEL_OFF: none), s = s_anchor + the BETA core's distance, the parallel
     // sensor heading (wrapped, and its unwrapped change since the lock), and

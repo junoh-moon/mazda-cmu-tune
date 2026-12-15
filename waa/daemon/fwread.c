@@ -43,8 +43,8 @@
 #include <unistd.h>
 
 const uint32_t fwr_addr[FWR_FIELDS] = {0x2000991c, 0x80305560, 0x200079a0, 0x20009d14, 0x20007f4c, 0x20007980, 0x20009904,
-                                      0x0000de5c, 0x00019318};
-const unsigned fwr_width[FWR_FIELDS] = {4, 4, 4, 4, 1, 4, 4, 4, 4};
+                                      0x0000de5c, 0x00019318, 0x20009104};
+const unsigned fwr_width[FWR_FIELDS] = {4, 4, 4, 4, 1, 4, 4, 4, 4, 64};
 
 static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint32_t g32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -263,6 +263,24 @@ int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, uns
     if (!d || m != FWR_DATA_LEN || g16(d) != 10 || g16(d + 2) != 1 || g32(d + 4) != fwr_addr[field] ||
         g32(d + 8) != fwr_width[field])
         return 1;
+    if (field == FWR_HOLD) {
+        /* 7.3.10.0.142 AP: 0x25cd0 clears the armed flag and starts a one-second
+           timer, 0x25dec clears its handle. Removal (0x25ed4) can leave a stale
+           handle with the flag set. Only attribute a hold with one peer. */
+        const uint8_t *p = d + 12;
+        if (p[10] != 1)
+            return -ENODATA;
+        unsigned slot = 0;
+        for (unsigned i = 1; i <= 8; i++) {
+            if (!p[16 + i] && g32(p + 28 + 4 * i)) {
+                if (slot)
+                    return -ENODATA;
+                slot = i;
+            }
+        }
+        *value = (g16(p + 2) << 8) | slot;
+        return 0;
+    }
     *value = fwr_width[field] == 1 ? d[12] : g32(d + 12);
     return 0;
 }
@@ -417,6 +435,8 @@ static struct {
     char *file_buf;
     size_t file_cap;
     long long sent_at, next_streak;
+    int hold_due;
+    long long hold_from;
     uint32_t state_seq;
     int state_n;
     char state[FWR_FILE_MAX];
@@ -607,6 +627,8 @@ static void worker(int fd, uint32_t phy, int netlink)
                 }
             long long dt = mono_us() - t0;
             r.us = dt > 0 ? (uint32_t)dt : 0;
+            if (q.field == FWR_HOLD)
+                r.at = wpp_now_ms(); /* bracket the read through completion, before the loop collects it */
         }
         memcpy(out, &r, sizeof r);
         if (send(fd, out, sizeof r + extra, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)(sizeof r + extra) &&
@@ -773,7 +795,9 @@ static void answer(long long now, const struct rep *r)
     unsigned f = r->field < FWR_FIELDS ? r->field : FWR_GATE;
     fr.field_ok[f] = !r->rc;
     fr.field_v[f] = r->value;
-    fr.field_at[f] = now;
+    fr.field_at[f] = f == FWR_HOLD ? r->at : now;
+    if (f == FWR_HOLD)
+        fr.hold_from = r->rc ? 0 : fr.sent_at;
     if (f == FWR_GATE) {
         fwr_gate_sample(&fr.gate, now, !r->rc, r->value);
         ring_put(now, r->rc ? '-' : '0' + (char)(r->value >> 11 & 3));
@@ -914,9 +938,27 @@ void fwr_collect(int64_t now)
     }
 }
 
+void fwr_stall_probe(void)
+{
+    fr.hold_due = 1;
+}
+
+void fwr_stall_hold(char *out, size_t cap, long long at, long long detect, long long end)
+{
+    long long to = fr.field_at[FWR_HOLD];
+    uint32_t v = fr.field_v[FWR_HOLD];
+    if (cap && fr.hold_from && fr.hold_from >= detect && fr.hold_from <= to && to < end) {
+        int n = snprintf(out, cap, " hold=%lld/%lld/%u/%u", fr.hold_from - at, to - at, v >> 8, v & 255);
+        if (n < 0 || (size_t)n >= cap)
+            *out = 0;
+    }
+}
+
 void fwr_tick(int64_t now, int64_t *until)
 {
     (void)until;
+    int hold = fr.hold_due;
+    fr.hold_due = 0; /* busy, disabled or older driver: skip, never retry in a later pass */
     fwr_collect(now);
     if (fr.want) {
         worker_start();
@@ -953,6 +995,8 @@ void fwr_tick(int64_t now, int64_t *until)
             f = i;
     if (f < FWR_FIELDS)
         fr.queue &= ~(1u << f);
+    else if (hold && gates && (fr.last.feat & 4) && !image_mismatch)
+        f = FWR_HOLD;
     else if (fr.cost.mode == FWR_FAST && now >= fr.next_streak) {
         f = FWR_STREAK;
         fr.next_streak = now + 10000;

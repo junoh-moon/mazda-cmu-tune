@@ -211,9 +211,9 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (n != 48 || g16(q + 4) != FAMILY || q[16] != 45 || g32(q + 24) != 0 /* phy0 */ || g32(q + 36) != 2)
         return 0;
     unsigned sel = g32(q + 44) - 0xf0;
-    if (sel > 8)
+    if (sel > 9)
         abort();
-    unsigned attempt = sel >= 7 ? (unsigned)++worker->id_attempts[sel - 7] : 0;
+    unsigned attempt = sel == 7 || sel == 8 ? (unsigned)++worker->id_attempts[sel - 7] : 0;
     int no_id = (attempt == 1 && !strcmp(mode, "transient")) ||
                 (sel == 7 && (!strcmp(mode, "missing-first") || !strcmp(mode, "psi-ambiguous"))) || (sel >= 7 && !strcmp(mode, "no-fwid")) ||
                 (sel == 8 && (!strcmp(mode, "only-psi") || !strcmp(mode, "late-psi"))) ||
@@ -273,8 +273,8 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     uint8_t *d = out + 28;
     /* Installer fixed_row table (dcd8bf8f): 0xf7 and 0xf8. The public
        signatures (git show 98b3038b:PHASE1_KO.md, line 174) identify the simulated image. */
-    uint32_t addr = sel == 7 ? 0x0000de5c : sel == 8 ? 0x00019318 : fwr_addr[sel];
-    unsigned width = sel >= 7 ? 4 : fwr_width[sel];
+    uint32_t addr = sel == 7 ? 0x0000de5c : sel == 8 ? 0x00019318 : sel == 9 ? 0x20009104 : fwr_addr[sel];
+    unsigned width = sel == 9 ? 64 : sel >= 7 ? 4 : fwr_width[sel];
     p16(d, 10), p16(d + 2, 1), p32(d + 4, addr + !strcmp(mode, "echo")), p32(d + 8, width);
     uint32_t word = field_values ? field_values[sel] : value;
     if (sel == FWR_GATE && !strcmp(mode, "rows-changes"))
@@ -832,7 +832,7 @@ int main(int argc, char **argv)
     static const uint8_t want[48] = {0x30, 0, 0, 0, 0x29, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x2d, 0, 0, 0, 8, 0, 1, 0,
                                      2, 0, 0, 0, 0x14, 0, 0x45, 0x80, 8, 0, 1, 0, 2, 0, 0, 0, 8, 0, 4, 0, 0xf0, 0, 0, 0};
     CHECK("request: 48 bytes, command 45, WIPHY, nested TESTDATA (interrogate, selector 0xf0)", n == 48 && !memcmp(buf, want, 48));
-    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, 9) == 0);
+    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, 10) == 0);
     uint8_t q[48], a[700];
     fwr_request(q, sizeof q, FAMILY, 9, 0, FWR_GATE); /* phy0 */
     mode = "ok", value = 0x1800;
@@ -878,6 +878,32 @@ int main(int argc, char **argv)
     m = answer(q, 48, a);
     CHECK("answer: the one-byte streak", !fwr_reply(a, m, FAMILY, 9, FWR_STREAK, &v) && v == 7);
     CHECK("answer refused: the echo of another field", fwr_reply(a, m, FAMILY, 9, FWR_GATE, &v) == 1);
+
+    /* AP image 7.3.10.0.142 at 0x25cd0, 0x25dec, 0x25ed4 and 0x25f2c, exercised with
+       command 10 at 0x1cf38. Removing a station cancels its timer but leaves the handle. */
+    CHECK("request: fixed hold selector", fwr_request(q, sizeof q, FAMILY, 9, 0, 9) == 48 && g32(q + 44) == 0xf9);
+    p32(q + 44, 0xf9);
+    m = answer(q, 48, a);
+    uint8_t *ap = a + 40;
+    p16(ap + 2, 100);
+    ap[10] = 1;
+    CHECK("hold: no timer after expiry", !fwr_reply(a, m, FAMILY, 9, 9, &v) && v == (100u << 8));
+    p32(ap + 28 + 8 * 4, 0x100);
+    CHECK("hold: last slot, even with a zero low byte", !fwr_reply(a, m, FAMILY, 9, 9, &v) && v == ((100u << 8) | 8));
+    ap[16 + 8] = 1;
+    CHECK("hold: a stale cancelled handle is not a hold", !fwr_reply(a, m, FAMILY, 9, 9, &v) && v == (100u << 8));
+    p16(ap + 2, 300);
+    p32(ap + 28 + 4, 1);
+    CHECK("hold: first slot, measured 16-bit threshold", !fwr_reply(a, m, FAMILY, 9, 9, &v) && v == ((300u << 8) | 1));
+    ap[10] = 0;
+    CHECK("hold: no associated station is no observation", fwr_reply(a, m, FAMILY, 9, 9, &v) == -ENODATA);
+    ap[10] = 2;
+    CHECK("hold: ambiguous station is no observation", fwr_reply(a, m, FAMILY, 9, 9, &v) == -ENODATA);
+    ap[10] = 1;
+    ap[16 + 8] = 0;
+    CHECK("hold: two suspended slots are ambiguous", fwr_reply(a, m, FAMILY, 9, 9, &v) == -ENODATA);
+    p32(a + 36, 4);
+    CHECK("hold: wrong width refused", fwr_reply(a, m, FAMILY, 9, 9, &v) == 1);
 
     /* ---- the node record, the kernel line */
     struct fwr_diag d;

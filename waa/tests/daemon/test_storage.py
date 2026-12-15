@@ -2016,23 +2016,55 @@ class Storage(unittest.TestCase):
             self.assertNotIn("00000", row)
         self.assertTrue(any(" rd=0/0" in row and "/-/" in row for row in wlfw), wlfw)
 
+    def hold_session(self, features, expected):
+        node = bytearray(132)
+        node[0:4] = b"WTR2"
+        node[12:16] = features.to_bytes(4, "little")
+        (self.root / "debug/ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (self.root / "debug/ieee80211/phy0/wl12xx/txdiag_v2").write_bytes(node)
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        _, _, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_NL80211": "1", "WAA_IEEE80211_SYS": str(self.root / "sys"), "WAA_RADIO_PICK": "/nonexistent",
+            "FIXTURE_HOLD": str(expected)})
+        self.assertTrue(any(r.startswith("fwgate n=") for r in rows), rows)
+        stalls = [r for r in rows if r.startswith("stall ")]
+        self.assertEqual(len(stalls), 3, rows)
+        return stalls
+
+    def test_stall_hold_once_only_for_pending_frames(self):
+        stalls = self.hold_session(0x107, 2)
+        first, second, empty = [dict(x.split("=", 1) for x in r.split()[1:]) for r in stalls]
+        for row, slot in ((first, 0), (second, 3)):
+            begin, end, limit, peer = map(int, row["hold"].split("/"))
+            self.assertTrue(300 <= begin <= end < int(row["ms"]), row)
+            self.assertEqual((limit, peer), (100, slot))
+        self.assertNotIn("hold", empty)
+
+    def test_stall_hold_ends_before_the_next_poll(self):
+        self.env["FIXTURE_END_AT_READ"] = "1"
+        early, later, empty = self.hold_session(0x107, 2)
+        self.assertIn(" ms=800 ", early)
+        self.assertNotIn(" hold=", early)
+        self.assertIn(" hold=", later)
+        self.assertNotIn(" hold=", empty)
+
+    def test_stall_hold_fits_beside_the_firmware_counters(self):
+        # The 383 B maximum leaves 39 characters for fx and any hold together.
+        self.env["FIXTURE_SATURATE"] = "1"
+        first, full, _ = self.hold_session(0x107, 2)
+        self.assertIn(" fx=- hold=", first)
+        self.assertIn(" fx=" + "/".join(["999999+"] * 5) + " gate=", full)
+        for row in (first, full):
+            self.assertLessEqual(len(row.split(" fx=")[1].split(" gate=")[0]), self.WIDTH["fx"])
+
     def test_an_early_stall_keeps_its_gate_samples(self):
         """With the diagnostic driver every stall row ends with the coexistence gate's 2 Hz samples from 1 s before
         the stall to its end (fwread.c). The ring holds 64 samples, about 32 s, and the rows are written at the
         minute's end: a stall in the minute's first half found its samples gone (gate=-). The samples are kept
         with the stall when it ends. storage_fixture.c FIXTURE_NL80211 answers every gate read (word clear)."""
-        node = bytearray(132)
-        node[0:4] = b"WTR2"
-        node[12:16] = (0x103).to_bytes(4, "little")  # the pinned stock image cached: the reads are allowed
-        (self.root / "debug/ieee80211/phy0/wl12xx").mkdir(parents=True)
-        (self.root / "debug/ieee80211/phy0/wl12xx/txdiag_v2").write_bytes(node)
-        (self.root / "sys/phy0").mkdir(parents=True)
-        (self.root / "sys/phy0/index").write_text("0\n")
-        marks, who, rows = self.tcp_stall_session("disconnected", {
-            "FIXTURE_NL80211": "1", "WAA_IEEE80211_SYS": str(self.root / "sys"), "WAA_RADIO_PICK": "/nonexistent"})
-        self.assertTrue(any(r.startswith("fwgate n=") for r in rows), rows)
-        stalls = [r for r in rows if r.startswith("stall ")]
-        self.assertEqual(len(stalls), 3, rows)
+        stalls = self.hold_session(0x103, 0)  # old diagnostic module, no new selectors
+        self.assertFalse(any(" hold=" in r for r in stalls))
         gates = [r.rsplit(" gate=", 1)[1] for r in stalls]
         # held 10.2-12.0 s and lost 20.4-23.5 s: more than 32 s before the minute's rows; the capped one 40-56 s
         held, lost, capped = gates
@@ -2222,7 +2254,7 @@ class Storage(unittest.TestCase):
         "vdrop": 5,  # video_session, video_first: the preload's word (off, miss, error, -), at most 5 (video.c vdrop)
         # stall (resources.c stall_row): a byte of tcp_info 3 digits; driver_state reads of a stall at most 20
         # (one character each); frames and queue sums clamped to 5 digits; Bluetooth reads 2 digits
-        # fx: five deltas saturated at six digits plus a '+' (7 characters each), with four separators
+        # fx: five saturated deltas and four separators. An optional hold shares these 39 characters.
         "u3": 3, "psbits": 20, "fw": 5, "n2": 2, "stall_end": 7, "fx": 39,
         # stall gate= (fwread.c fwr_stall_gate): one character per 2 Hz gate sample, at most 33
         "gatebits": 33,

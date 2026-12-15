@@ -6,8 +6,8 @@ own routines executed side by side on ARM (unicorn) with the same inputs:
     stock private data, skbs, calls and bus traffic (one 264-byte read, one 4-byte write);
   - the read-only node: registration (its file operations), one complete 132-byte record per open,
     host residence across the jiffies wrap, the oldest outstanding id's age, short buffer and fault
-    keep the interval, the next read starts a new one; the cached-image witness (0x103 stock image);
-  - the nine fixed-field selectors: the request (CMD_READ_MEMORY, address, width) in the driver's
+    keep the interval, the next read starts a new one; the cached-image witness (0x107 stock image);
+  - the ten fixed-field selectors: the request (CMD_READ_MEMORY, address, width) in the driver's
     own buffer, the reply's value kept; ACX ids outside the diagnostic range as stock; a role or
     image that is not admitted is refused before any bus access;
   - add-peer: all 256 WME/mask/max-SP/result cases build the same command bytes as stock; only a
@@ -304,7 +304,7 @@ check('history: failures and retried successes at one tick keep its worst in one
 w = r['words']
 check('node: short buffer -EMSGSIZE, fault -EFAULT (interval kept), one record per open', r['short'] and r['fault'] and r['once'])
 check('node: header: magic, power-save bitmap, now, features (no witness without a cached image), serial, its time',
-      w[:8] == (int.from_bytes(b'WTR2', 'little'), 4, 119, 3, 3, 118, 0, 16), w[:8])
+      w[:8] == (int.from_bytes(b'WTR2', 'little'), 4, 119, 7, 3, 118, 0, 16), w[:8])
 check('node: host residence across the jiffies wrap (sum, max) and the oldest outstanding id age',
       w[24:29] == (sum(range(13, 29)), 0, 28, 0, 135), w[24:29])
 check('node: completion buckets, value sum, max/invalid/ACKs', list(w[14:24]) == [[0, 1, 3, 8, 9, 4, 2, 5, 6, 7, 0, 3, 0, 0, 0, 0].count(i) for i in range(9)] + [1]
@@ -312,8 +312,8 @@ check('node: completion buckets, value sum, max/invalid/ACKs', list(w[14:24]) ==
 check('node: TX completion during a faulting copy is in the next interval', r['next'] and
       r['w2'][6:14] == (1, 1, 53, 0, 53, 0, 3, 3 << 8) and
       r['w2'][14:24] == (1,) + (0,) * 9 and r['w2'][29:32] == (27, 0, 27), r['w2'])
-check('node: witness 0x103 for the pinned stock image cached, 0x203 for the comparator bytes',
-      r['witness_stock'] == 0x103 and r['witness_cmp'] == 0x203, (hex(r['witness_stock']), hex(r['witness_cmp'])))
+check('node: bit 2 advertises the hold read, with stock (0x107) or comparator (0x207) witness',
+      r['witness_stock'] == 0x107 and r['witness_cmp'] == 0x207, (hex(r['witness_stock']), hex(r['witness_cmp'])))
 print(f'     (completion fold: {r["steps"]} instruction visits for 16 records)')
 
 
@@ -359,7 +359,7 @@ def routed_to(u, selector, target):
     return u.reg_read(UC_ARM_REG_PC) == target, registers
 
 
-for lo, hi in ((0x48, 0xef), (0xf9, 0xff)):
+for lo, hi in ((0x48, 0xef), (0xfa, 0xff)):
     check(f'fields: ordinary ACX ids {lo:#04x}..{hi:#04x} follow stock',
           all((copy := routed_to(cu, sel, INTERROGATE))[0] and copy == routed_to(su, sel, INTERROGATE)
               for sel in range(lo, hi + 1)))
@@ -370,6 +370,7 @@ for i, addr in enumerate(FIELDS):
     n = 1 if i == 4 else 4
     good &= field(su, 0xf0 + i, INTERROGATE)[1] == 0xf0 + i   # stock: just another id
     good &= field(cu, 0xf0 + i, SEND) == (0x80000, 10, 0x90000, 12)
+    good &= get(cu, cu.reg_read(UC_ARM_REG_SP)) == 16
     good &= bytes(cu.mem_read(0x90004, 8)) == struct.pack('<II', addr, n) and bytes(cu.mem_read(0x9000c, 564)) == bytes(564)
     cu.mem_write(0x90000, b'\x0a\0\x01\0' + struct.pack('<II', addr, n) + (42).to_bytes(n, 'little'))
     cu.reg_write(UC_ARM_REG_R0, 0)
@@ -380,7 +381,16 @@ for sel, addr in ((0xf7, 0xde5c), (0xf8, 0x19318)):
     reached, args = routed_to(cu, sel, SEND)
     check(f'fields: selector {sel:#04x} reads the first code word at {addr:#06x}',
           reached and args == (0x80000, 10, 0x90000, 12)
-          and bytes(cu.mem_read(0x90004, 8)) == struct.pack('<II', addr, 4))
+          and bytes(cu.mem_read(0x90004, 8)) == struct.pack('<II', addr, 4)
+          and get(cu, cu.reg_read(UC_ARM_REG_SP)) == 16)
+
+# Stock wl128x-fw-4-sr.bin 0x25cd0, 0x25dec: all eight AP slots fit through byte 63.
+# Command 10 at 0x1cf38 returns address + length + data, plus the command header.
+reached, args = routed_to(cu, 0xf9, SEND)
+check('fields: 0xf9 reads just 64 bytes of AP failure state, 12-byte request, 76-byte response',
+      reached and args == (0x80000, 10, 0x90000, 12)
+      and bytes(cu.mem_read(0x90004, 572)) == struct.pack('<II', 0x20009104, 64) + bytes(564)
+      and get(cu, cu.reg_read(UC_ARM_REG_SP)) == 76)
 
 
 def refused_before_bus():
@@ -389,7 +399,7 @@ def refused_before_bus():
             raise AssertionError('reached the mailbox')
     h = cu.hook_add(UC_HOOK_CODE, stop)
     try:
-        return field(cu, 0xf0, 0x1bc20)[0] == 0xffffffa1
+        return all(field(cu, sel, 0x1bc20, (INTERROGATE,))[0] == 0xffffffa1 for sel in (0xf0, 0xf9))
     finally:
         cu.hook_del(h)
 

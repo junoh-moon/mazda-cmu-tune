@@ -1491,7 +1491,7 @@ struct stall {
     char psi[STALL_FW_READS + 1]; /* beside each read: wl12xx interrupted since the sample before (1/0/-) */
     unsigned aps;                 /* reads with the host's ap_ps_map set */
     int64_t fx_at;                /* the start read's snapshot (0 none): the end must be a different one */
-    char fx[48];                  /* end minus start, "-" when an endpoint is missing */
+    char fx[40];                  /* five deltas or "-", then hold only if it fits the same 39 bytes */
     /* the gate word's samples from 1 s before the stall to its end (diagnostic driver; fwread.c), taken when it
        ends: the ring holds about 32 s and the row is written at the minute's end. 2 Hz: a capped stall's 16 s and
        the second before it. */
@@ -1618,6 +1618,8 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
             o += fx_append(o, sizeof s->fx - (size_t)(o - s->fx), fws.stall_base[i], fws.v[i], i);
         }
     }
+    size_t used = strlen(s->fx);
+    fwr_stall_hold(s->fx + used, sizeof s->fx - used, s->at, s->detected, end);
     st.count++;
     st.sum_ms += s->ms;
     if (s->ms > st.max_ms)
@@ -1718,6 +1720,8 @@ static void stall_fw(int64_t now)
         return;
     s->aps += f.hps > 0;
     int alloc = f.alloc > FW_MAX ? FW_MAX : (int)f.alloc, txq = f.txq > FW_MAX ? FW_MAX : (int)f.txq;
+    if (alloc > 0 && s->fw[0] <= 0)
+        fwr_stall_probe(); /* first nonempty firmware queue in this stall */
     if (s->fw[0] < 0 || alloc > s->fw[0])
         s->fw[0] = alloc;
     if (s->fw[1] < 0 || alloc < s->fw[1])

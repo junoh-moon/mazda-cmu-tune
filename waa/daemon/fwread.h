@@ -8,7 +8,7 @@
 
 enum { FWR_SEL0 = 0xf0, FWR_DIAG_LEN = 132, FWR_TESTMODE = 45, FWR_DATA_LEN = 576 };
 enum { FWR_GATE, FWR_CLOCK, FWR_CLEAR, FWR_ARM, FWR_STREAK, FWR_INPUT, FWR_REQUEST,
-       FWR_ID_PSI, FWR_ID_TIM, FWR_FIELDS };
+       FWR_ID_PSI, FWR_ID_TIM, FWR_HOLD, FWR_FIELDS };
 extern const uint32_t fwr_addr[FWR_FIELDS];
 extern const unsigned fwr_width[FWR_FIELDS];
 
@@ -18,7 +18,9 @@ size_t fwr_request(uint8_t *buf, size_t cap, uint16_t family, uint32_t seq, uint
 /* The answer to that request: 0 and *value (the field, little-endian, its width) when it is the
    kernel's answer to seq in family with nested TESTDATA holding child 3 of exactly 576 bytes that
    echoes command 10, status 1, the field's address and width; a negative errno for the kernel's
-   netlink error to seq; 1 for anything else (another sequence, a short or malformed message). */
+   netlink error to seq; 1 for anything else (another sequence, a short or malformed message).
+   FWR_HOLD returns (threshold << 8) | suspended slot (0 if none), -ENODATA unless a single
+   station is associated and at most one slot is suspended. */
 int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned field, uint32_t *value);
 
 /* One complete txdiag_v2 record (patches/wl12xx_diag.s reader); 0 ok, -1 short or not ours. */
@@ -107,6 +109,9 @@ int fwr_air(long long from, long long to, struct fwr_air_bin *out, int max, cons
 void fwr_minute_rows(int full); /* full: a streaming minute, not a session-end row */
 void fwr_peer_row(void);                     /* a new association */
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to);
+/* One optional read this pass. Only report a read entirely within the stall. */
+void fwr_stall_probe(void);
+void fwr_stall_hold(char *out, size_t cap, long long at, long long detect, long long end);
 /* the confirmation the selector waits for (CMU TUNE radio/confirm), once a boot: rx and tx of the
    station both rose since its previous call for the same station (rxtx: its counters, -1 unread) */
 void fwr_confirm(const char *station, const long long rxtx[2]);

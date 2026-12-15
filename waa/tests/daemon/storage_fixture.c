@@ -232,6 +232,15 @@ static ssize_t nl80211(const unsigned char *q, size_t n)
         nl_p16(out + 24, 4 + 576), nl_p16(out + 26, 3);
         nl_p16(out + 28, 10), nl_p16(out + 30, 1);
         nl_p32(out + 32, sel < FWR_FIELDS ? fwr_addr[sel] : 0), nl_p32(out + 36, sel < FWR_FIELDS ? fwr_width[sel] : 0);
+        if (sel == 9) {
+            /* Stock 7.3.10.0.142 AP (0x25cd0, 0x25ed4): in the first stall the old
+               timer was cancelled. In the second it is live. The third has no allocation. */
+            ++worker_time[1];
+            nl_p16(out + 42, 100);
+            out[40 + 10] = 1;
+            out[40 + 16 + 3] = *worker_time < 1000020000;
+            nl_p32(out + 40 + 28 + 3 * 4, 1);
+        }
     } else
         return (ssize_t)n; /* no answer */
     nl_p32(out, (uint32_t)len);
@@ -680,6 +689,12 @@ static void tcp_scenario(int64_t t, int stopped)
         fx.dr = fx.ar = (unsigned)(t - (tail ? 66000 : 40000));
         ps = 8, alloc = 1, flags = 0x800, inactive = fx.dr;
     }
+    if (getenv("FIXTURE_HOLD") && atoi(getenv("FIXTURE_HOLD"))) {
+        if (lost) alloc = 4;
+        if (quiet) alloc = 0;
+        if (held && t > 11000 && getenv("FIXTURE_END_AT_READ"))
+            fx.dr = fx.ar = t == 11100 ? 100 : 0; /* next poll backdates recovery to the read */
+    }
     if (getenv("FIXTURE_STALL_PATH")) {
         path_history(dbg, (unsigned)t);
         fx.timer = held ? 4 : lost ? 1 : 0;
@@ -992,7 +1007,7 @@ int main(int argc, char **argv)
         return 2;
     if (getenv("FIXTURE_NL80211")) {
         fixture_pid = getpid();
-        worker_time = mmap(NULL, sizeof *worker_time, PROT_READ | PROT_WRITE,
+        worker_time = mmap(NULL, 2 * sizeof *worker_time, PROT_READ | PROT_WRITE,
                            MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (worker_time == MAP_FAILED)
             return 2;
@@ -1424,6 +1439,10 @@ int main(int argc, char **argv)
             return log_sync() != 0;
         }
         tcp_run(start, 69900, stopped);
+        if (getenv("FIXTURE_HOLD") && worker_time[1] != atoi(getenv("FIXTURE_HOLD"))) {
+            fprintf(stderr, "expected %s hold reads, got %lld\n", getenv("FIXTURE_HOLD"), (long long)worker_time[1]);
+            return 2;
+        }
         if (getenv("FIXTURE_BOUNDARY_JOIN") || getenv("FIXTURE_TAIL_PIC")) car_video_state(1, 0);
         now = start + 70000;
         tcp_scenario(70000, stopped);

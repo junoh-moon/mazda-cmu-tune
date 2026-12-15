@@ -183,7 +183,8 @@ def windows(lines):
     """Session-start windows by (daemon start, number): the daemon numbers its windows from 1 at each start, so
     the key counts the startup rows before the window's rows (0: none in the lines given; pass rotated segments
     oldest first). Each: {"end": swin_end fields (with "time"), "slots": [sample or None] * 600,
-    "stalls": [{"at", "ms", "end", "bins": [air_bin], "why"}], "over": n}."""
+    "stalls": [{"at", "ms", "end", "bins": [air_bin], "why"}], "over": n,
+    "music": [like stalls, but at is the end, complete checks parts and coverage, refused counts prior losses]}."""
     out = {}
     boot = 0
     for raw in lines:
@@ -194,9 +195,10 @@ def windows(lines):
             boot += 1
             continue
         kind, f = words[1], _fields(words[2:])
-        if kind not in ("swin", "swin_end", "stall_air") or "n" not in f:
+        if kind not in ("swin", "swin_end", "stall_air", "music_air") or "n" not in f:
             continue
-        w = out.setdefault((boot, int(f["n"])), {"end": None, "slots": [None] * 600, "stalls": [], "over": 0})
+        w = out.setdefault((boot, int(f["n"])), {"end": None, "slots": [None] * 600, "stalls": [], "over": 0,
+                                                "music": []})
         if kind == "swin":
             slot, v = int(f["i"]), f["v"]
             while v and slot < 600:
@@ -208,14 +210,35 @@ def windows(lines):
         elif "over" in f:
             w["over"] = int(f["over"])
         else:
-            key = (int(f["at"]), int(f["ms"]))
-            stall = next((s for s in w["stalls"] if (s["at"], s["ms"]) == key), None)
+            events = w["music" if kind == "music_air" else "stalls"]
+            key = (int(f["at"]), int(f["ms"]), f["end"])
+            stall = next((s for s in events if (s["at"], s["ms"], s["end"]) == key), None)
             if stall is None:
                 stall = {"at": key[0], "ms": key[1], "end": f["end"], "bins": [], "why": f.get("why")}
-                w["stalls"].append(stall)
+                events.append(stall)
+            if kind == "music_air":
+                stall.setdefault("parts", []).append(f.get("k"))
+                stall["refused"] = int(f.get("refused", 0))
             for entry in f.get("b", "").split(",") if "b" in f else ():
                 stall["bins"].append(air_bin(entry))
+    for w in out.values():
+        for event in w["music"]:
+            parts = event.pop("parts")
+            event["complete"] = (parts == [f"{i+1}/{len(parts)}" for i in range(len(parts))]
+                                 and _music_covered(event["bins"]))
     return out
+
+
+def _music_covered(bins):
+    """Only the requested interval matters, not unused ticks in the outer bins."""
+    until = -4000
+    for b in bins:
+        if b["offset"] > until:
+            return False
+        until = max(until, b["offset"] + b["seen"])
+        if until > 500:
+            return True
+    return False
 
 
 def air_bin(entry):

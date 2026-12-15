@@ -39,6 +39,7 @@ int note_stall_path(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* The session-start window's rows (swin.c): their own allowance, all of a window or nothing (1 granted and
    charged), then each granted row appended uncharged. */
 int log_window_grant(size_t bytes);
+int log_music_grant(size_t bytes);
 int note_window(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int log_stall_overflow(unsigned total, unsigned budget, int final);
 int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

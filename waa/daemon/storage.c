@@ -57,14 +57,15 @@ int read_text(const char *path, char *buf, size_t cap)
    spending the event rate, burst or key debt. See the retention arithmetic. */
 /* Another 119 KiB holds the session-start window's own allowance (SWIN_*) for
    ten hours: its 48 KiB burst and 2 B/s, 72,000 bytes in ten hours. */
-enum { LOG_SEGMENT = 2328 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
+/* Playback lookbacks: a separate 168 KiB per segment, including queued rows. */
+enum { LOG_SEGMENT = 2496 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
 /* The session-start window (swin.c) writes after it closes, all of a window or a
    stall or nothing, from this allowance alone: never the event credit, the key
    borrow or the path and short surplus. A window is about 10 KB and a stall's
    car->phone history up to about 1 KB; 48 KiB holds a worst session start with
    twelve stalls twice over, and 2 B/s refills a typical one in about 1.5 h. */
 enum { SWIN_BURST = 49152, SWIN_PER_SEC = 2 };
-static int64_t swin_credit = SWIN_BURST * 1000;
+enum { MUSIC_BURST = 49152, MUSIC_PER_SEC = 3 };
 /* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
    irq, wlan and tcp detail) leave to event rows: when the budget runs short
    the detail goes first, never a gap, stream, session or error row first. */
@@ -451,23 +452,37 @@ void log_final(const char *end, int end_written)
         dropped = dropped_bulk = 0;
 }
 
-int log_window_grant(size_t bytes)
+struct allowance {
+    int64_t last, left;
+};
+static int grant(struct allowance *a, int burst, int rate, size_t bytes)
 {
-    static int64_t last = -1;
     int64_t now = wpp_now_ms();
-    if (last >= 0 && now > last) {
-        swin_credit += (now - last) * SWIN_PER_SEC;
-        if (swin_credit > SWIN_BURST * 1000)
-            swin_credit = SWIN_BURST * 1000;
+    if (a->last >= 0 && now > a->last) {
+        a->left += (now - a->last) * rate;
+        if (a->left > burst * 1000)
+            a->left = burst * 1000;
     }
-    last = now;
-    if (swin_credit < (int64_t)bytes * 1000)
+    a->last = now;
+    if (a->left < (int64_t)bytes * 1000)
         return 0;
-    swin_credit -= (int64_t)bytes * 1000;
+    a->left -= (int64_t)bytes * 1000;
     return 1;
 }
 
-/* A row log_window_grant paid for: appended as it is, uncharged. */
+int log_window_grant(size_t bytes)
+{
+    static struct allowance start = {-1, SWIN_BURST * 1000};
+    return grant(&start, SWIN_BURST, SWIN_PER_SEC, bytes);
+}
+
+int log_music_grant(size_t bytes)
+{
+    static struct allowance music = {-1, MUSIC_BURST * 1000};
+    return grant(&music, MUSIC_BURST, MUSIC_PER_SEC, bytes);
+}
+
+/* A row already paid for at enqueue: appended as it is, uncharged. */
 int note_window(const char *fmt, ...)
 {
     char line[384];

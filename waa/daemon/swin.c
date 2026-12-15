@@ -96,12 +96,23 @@ static struct pending {
 } pend[SWIN_STALLS];
 static unsigned npend, kept, over, sess_n;
 static int64_t sess_at;
+/* Up to eight published minutes at a read, plus the first eight timeout controls. */
+enum { CONTROLS = 8, MUSIC_PENDING = 8 + CONTROLS };
+static struct pending music[MUSIC_PENDING];
+static unsigned nmusic, controls;
+static int64_t active_at;
 /* The rows waiting to be written ('\n' after each): a window or a stall is queued whole or not at all, and the
    items refused (the allowance, or no room here) since the last one queued are counted on that next item's last
    row as refused=<count>, never as a row of the ordinary budget. */
-static char ob[SWIN_OUTBOX];
-static size_t ob_head, ob_tail;
-static unsigned refused;
+struct outbox {
+    char *buf;
+    size_t cap, head, tail;
+    unsigned refused;
+    int (*grant)(size_t);
+};
+static char start_buf[SWIN_OUTBOX], music_buf[12288];
+static struct outbox start_q = {.buf = start_buf, .cap = sizeof start_buf, .grant = log_window_grant};
+static struct outbox music_q = {.buf = music_buf, .cap = sizeof music_buf, .grant = log_music_grant};
 static int64_t drain_at;
 
 static const char by_sample[] = "sample";
@@ -193,57 +204,56 @@ static int stamp(void)
 }
 typedef int (*row_fn)(const void *ctx, unsigned r, char *line, size_t cap);
 /* the rows of one item into the queue, all or none */
-static void enqueue(row_fn row, const void *ctx)
+static void enqueue(struct outbox *q, row_fn row, const void *ctx)
 {
     char line[384], tail[24] = "";
     size_t cost = 0, bytes = 0;
     unsigned rows = 0;
-    if (refused)
-        snprintf(tail, sizeof tail, " refused=%u", refused);
+    if (q->refused)
+        snprintf(tail, sizeof tail, " refused=%u", q->refused);
     for (; row(ctx, rows, line, sizeof line); rows++) {
         bytes += strlen(line) + 1;
-        cost += (size_t)stamp() + strlen(line) + 1;
+        cost += (q == &music_q ? 20u : (size_t)stamp()) + strlen(line) + 1;
     }
     bytes += strlen(tail);
     cost += strlen(tail);
-    if (ob_head == ob_tail)
-        ob_head = ob_tail = 0;
-    else if (ob_head && ob_tail + bytes > sizeof ob) {
-        memmove(ob, ob + ob_head, ob_tail - ob_head);
-        ob_tail -= ob_head;
-        ob_head = 0;
+    if (q->head && q->tail + bytes > q->cap) {
+        memmove(q->buf, q->buf + q->head, q->tail - q->head);
+        q->tail -= q->head;
+        q->head = 0;
     }
-    if (!rows || ob_tail + bytes > sizeof ob || !log_window_grant(cost)) {
-        if (rows && refused < 99999)
-            refused++;
+    if (!rows || q->tail + bytes > q->cap || !q->grant(cost)) {
+        if (rows && q->refused < 99999)
+            q->refused++;
         return;
     }
-    if (ob_head == ob_tail)
+    if (!start_q.tail && !music_q.tail)
         drain_at = wpp_now_ms() + SWIN_DRAIN_MS; /* never in the pass that queued it */
     for (unsigned r = 0; r < rows; r++) {
         row(ctx, r, line, sizeof line);
         size_t n = strlen(line);
-        memcpy(ob + ob_tail, line, n);
-        ob_tail += n;
+        memcpy(q->buf + q->tail, line, n);
+        q->tail += n;
         if (r + 1 == rows) {
-            memcpy(ob + ob_tail, tail, strlen(tail));
-            ob_tail += strlen(tail);
+            memcpy(q->buf + q->tail, tail, strlen(tail));
+            q->tail += strlen(tail);
         }
-        ob[ob_tail++] = '\n';
+        q->buf[q->tail++] = '\n';
     }
-    refused = 0;
+    q->refused = 0;
 }
 static void drain_one(void)
 {
     char line[384];
-    const char *at = ob + ob_head, *nl = memchr(at, '\n', ob_tail - ob_head);
+    struct outbox *q = start_q.tail ? &start_q : &music_q;
+    const char *at = q->buf + q->head, *nl = memchr(at, '\n', q->tail - q->head);
     size_t n = (size_t)(nl - at);
     memcpy(line, at, n < sizeof line ? n : sizeof line - 1);
     line[n < sizeof line ? n : sizeof line - 1] = 0;
     note_window("%s", line);
-    ob_head += n + 1;
-    if (ob_head == ob_tail)
-        ob_head = ob_tail = 0;
+    q->head += n + 1;
+    if (q->head == q->tail)
+        q->head = q->tail = 0;
 }
 
 /* row r of the closed window: the samples in rows of SWIN_PER_ROW, then the end row; 0 past the last */
@@ -300,23 +310,25 @@ static void window_close(const char *end)
     w.end = end;
     w.ru1 = rusage_ms();
     swin_netstat(w.ns1);
-    enqueue(window_row, NULL);
+    enqueue(&start_q, window_row, NULL);
 }
 
 /* One stall's bins as entries: <offset from at, ms> then ? (no read covered it), - (no record in a read that did)
    or :<64 tick bits, tick 0 lowest> with ~<ms seen> for a bin still filling, r<result> unless clean, m<timed
    completions> (m: not a hex digit, so it cannot run on from r's value), p<peer PS>.<status offset ms>.<oldest ms>. */
-static size_t air_entries(const struct pending *p, char *out, size_t cap, const char **why)
+static size_t air_entries(const struct pending *p, int playback, char *out, size_t cap, const char **why)
 {
     struct fwr_air_bin bins[40];
-    int n = fwr_air(p->at - 500, p->at + p->ms + 500, bins, 40, why);
+    /* Pad both ends by a tick: fwr_air maps integer ms to 10 ms ticks. */
+    int n = playback ? fwr_air(p->at - 4010, p->at + 510, bins, 40, why)
+                     : fwr_air(p->at - 500, p->at + p->ms + 500, bins, 40, why);
     size_t k = 0;
     out[0] = 0;
     for (int i = 0; i < n && k + 120 < cap; i++) {
         const struct fwr_air_bin *b = &bins[i];
         long long off = b->start - p->at;
         k += (size_t)snprintf(out + k, cap - k, "%s%lld", k ? "," : "", off);
-        if (b->state == 2) {
+        if (b->state == 2 || (playback && b->start < active_at)) {
             out[k++] = '?';
             out[k] = 0;
             continue;
@@ -346,16 +358,19 @@ static size_t air_entries(const struct pending *p, char *out, size_t cap, const 
 struct air {
     const struct pending *p;
     const char *e, *why;
+    int playback;
 };
 /* row r of a stall: its entries cut at commas into rows of at most 280 characters; 0 past the last */
 static int air_row(const void *ctx, unsigned r, char *line, size_t cap)
 {
     const struct air *a = ctx;
     const struct pending *p = a->p;
+    const char *kind = a->playback ? "music_air" : "stall_air";
+    size_t width = a->playback ? 224 : 280;
     if (a->why || !*a->e) {
         if (r)
             return 0;
-        snprintf(line, cap, "stall_air n=%u at=%lld ms=%lld end=%s history=n/a why=%s", p->n, p->at, p->ms, p->end,
+        snprintf(line, cap, "%s n=%u at=%lld ms=%lld end=%s history=n/a why=%s", kind, p->n, p->at, p->ms, p->end,
                  a->why ? a->why : "no-bins");
         return 1;
     }
@@ -364,12 +379,12 @@ static int air_row(const void *ctx, unsigned r, char *line, size_t cap)
     size_t mine_len = 0;
     while (*from) {
         size_t len = strlen(from);
-        if (len > 280) {
-            len = 280;
+        if (len > width) {
+            len = width;
             while (len && from[len] != ',')
                 len--;
             if (!len)
-                len = 280;
+                len = width;
         }
         if (parts == r)
             mine = from, mine_len = len;
@@ -380,7 +395,7 @@ static int air_row(const void *ctx, unsigned r, char *line, size_t cap)
     }
     if (!mine)
         return 0;
-    snprintf(line, cap, "stall_air n=%u at=%lld ms=%lld end=%s k=%u/%u b=%.*s", p->n, p->at, p->ms, p->end, r + 1,
+    snprintf(line, cap, "%s n=%u at=%lld ms=%lld end=%s k=%u/%u b=%.*s", kind, p->n, p->at, p->ms, p->end, r + 1,
              parts, (int)mine_len, mine);
     return 1;
 }
@@ -392,12 +407,26 @@ static int over_row(const void *ctx, unsigned r, char *line, size_t cap)
     snprintf(line, cap, "stall_air n=%u over=%u", sess_n, over);
     return 1;
 }
-static void air_queue(const struct pending *p)
+static void air_queue(const struct pending *p, int playback)
 {
     static char e[4096];
-    struct air a = {p, e, NULL};
-    air_entries(p, e, sizeof e, &a.why);
-    enqueue(air_row, &a);
+    struct air a = {p, e, NULL, playback};
+    air_entries(p, playback, e, sizeof e, &a.why);
+    enqueue(playback ? &music_q : &start_q, air_row, &a);
+}
+
+void swin_music(long long at, unsigned ms, int control)
+{
+    if (!active_at || at < active_at || at > wpp_now_ms() || (control && controls >= CONTROLS))
+        return;
+    if (nmusic == MUSIC_PENDING) {
+        if (music_q.refused < 99999)
+            music_q.refused++;
+        return;
+    }
+    if (control)
+        controls++;
+    music[nmusic++] = (struct pending){at, ms, control ? "data" : "zero", sess_n};
 }
 /* final: queue every pending stall now with what the history holds; never while the window is open otherwise */
 static void air_due(int64_t now, int final)
@@ -410,15 +439,24 @@ static void air_due(int64_t now, int final)
         const struct pending *p = &pend[i];
         long long end = p->at + p->ms;
         if (final || !until || until >= end + 500 + 640 || now >= end + 25000)
-            air_queue(p);
+            air_queue(p, 0);
         else
             pend[keep++] = *p;
     }
     npend = keep;
     if (final && over) {
-        enqueue(over_row, NULL);
+        enqueue(&start_q, over_row, NULL);
         over = 0;
     }
+    keep = 0;
+    for (unsigned i = 0; i < nmusic; i++) {
+        const struct pending *p = &music[i];
+        if (final || until >= p->at + 510 || now >= p->at + 25000)
+            air_queue(p, 1);
+        else
+            music[keep++] = *p;
+    }
+    nmusic = keep;
 }
 
 void swin_accept(int64_t now, int fresh)
@@ -427,6 +465,7 @@ void swin_accept(int64_t now, int fresh)
         return;
     window_close("new");
     air_due(now, 1);
+    active_at = controls = 0;
     memset(&w, 0, sizeof w);
     w.open = 1;
     w.n = sess_n = ++seq;
@@ -451,6 +490,8 @@ void swin_found(int found, long long cpu_us, long long wall_us)
 
 void swin_active(int64_t now)
 {
+    if (sess_n)
+        active_at = now;
     if (w.open && w.act < 0)
         w.act = now - w.at;
 }
@@ -464,6 +505,7 @@ void swin_end(void)
 void swin_flush(void)
 {
     air_due(wpp_now_ms(), 1);
+    active_at = 0;
 }
 
 void swin_exit(void)
@@ -471,7 +513,7 @@ void swin_exit(void)
     window_close("exit");
     receiver_lookup_cancel();
     air_due(wpp_now_ms(), 1);
-    while (ob_head < ob_tail)
+    while (start_q.tail || music_q.tail)
         drain_one();
 }
 
@@ -498,15 +540,15 @@ void swin_tick(int64_t *until)
                 *until = next;
         }
     }
-    if (npend)
+    if (npend || nmusic)
         air_due(now, 0);
     /* one queued row a pass, SWIN_DRAIN_MS apart, only while no window is open */
-    if (w.open || ob_head == ob_tail)
+    if (w.open || (!start_q.tail && !music_q.tail))
         return;
     if (now >= drain_at) {
         drain_one();
         drain_at = now + SWIN_DRAIN_MS;
     }
-    if (ob_head < ob_tail && until && drain_at < *until)
+    if ((start_q.tail || music_q.tail) && until && drain_at < *until)
         *until = drain_at;
 }

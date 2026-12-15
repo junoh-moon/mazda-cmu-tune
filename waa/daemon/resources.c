@@ -1600,6 +1600,8 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     st.interval_next = (st.interval_next + 1) % RING;
     s->end = why;
     swin_stall(s->at, s->ms, why); /* the session-start window's early stalls (swin.c) */
+    if (s->rtm > 0 && s->ms >= 1000 && !strcmp(why, "data"))
+        swin_music(end, (unsigned)s->ms, 1);
     s->rtx = st.total >= st.total0 ? st.total - st.total0 : 0;
     long long sta[3];
     sta_read(sta);

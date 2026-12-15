@@ -5,6 +5,8 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "stream.h"
+#include "swin.h"
+#include "fwread.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -3360,6 +3362,52 @@ static void h23(void)
  * session and moves the base, also when the next offer has already started. */
 /* test_agap.py: the preload's gap file (gap_test's) read by the daemon twice (the second read prints nothing new);
  * lost: only its first record, then only its third, then the first of another process */
+static void music_case(const char *file)
+{
+    /* Real reader and writer; synthetic history per patches/wl12xx_diag.s (WTR2/WSH1).
+       One successful peer completion per bin. Time advances in 10 s reads, just
+       as radio_ten_seconds does, past the end of the 90 s startup eligibility. */
+    char node[512], path[512], text[16384];
+    const char *root = getenv("WAA_DIR");
+    snprintf(node, sizeof node, "%s/ieee80211/phy0/wl12xx/txdiag_v2", root);
+    snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
+    setenv("WAA_IEEE80211_SYS", root, 1);
+    writer_clock = 60000;
+    swin_accept(writer_clock, 1);
+    swin_active(writer_clock);
+    for (; writer_clock <= 300000; writer_clock += 10000) {
+        uint32_t w[34 + 32 * 12] = {0};
+        memcpy(w, "WTR2", 4);
+        w[2] = (uint32_t)(writer_clock / 10);
+        memcpy(w + 33, "WSH1", 4);
+        for (unsigned i = 0; i < 32; i++) {
+            unsigned bin = w[2] / 64 - i, k = 34 + (bin % 32) * 12;
+            w[k] = bin + 1;
+            w[k + 1] = 1;
+            w[k + 4] = bin + 1; /* status serial, offset zero, peer awake */
+            w[k + 5] = bin * 64;
+            w[k + 7] = UINT32_MAX;
+        }
+        FILE *fp = fopen(node, "wb");
+        if (!fp || fwrite(w, sizeof w, 1, fp) != 1 || fclose(fp)) abort();
+        fwr_begin_pass(0);
+        if (writer_clock == 60000)
+            fwr_session_start(root, "phy0");
+        else
+            fwr_diag_sample(writer_clock);
+        swin_tick(NULL);
+    }
+    writer_clock = 300000;
+    CHECK(fwr_history_until() == writer_clock, "no diagnostic snapshot");
+    if (read_text(file, text, sizeof text) <= 0) abort();
+    put(path, text);
+    stream_gap_rows();
+    stream_gap_rows();
+    swin_end();
+    swin_flush();
+    fwr_session_end();
+    swin_exit();
+}
 static void agap_case(const char *file, int lost)
 {
     char path[512], text[16384], *line[16];
@@ -3635,6 +3683,8 @@ int main(int argc, char **argv)
         h4();
     else if (argc > 1 && !strcmp(argv[1], "h5"))
         h5();
+    else if (argc > 3 && !strcmp(argv[1], "agap") && !strcmp(argv[3], "music"))
+        music_case(argv[2]);
     else if (argc > 2 && !strcmp(argv[1], "agap"))
         agap_case(argv[2], argc > 3 && !strcmp(argv[3], "lost"));
     else if (argc > 1 && !strcmp(argv[1], "lategap"))

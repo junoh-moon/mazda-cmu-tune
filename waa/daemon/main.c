@@ -431,6 +431,7 @@ static void finish(const char *reason, int failed)
     int offered = d.phase == OFFERED, charged = failed && offered && !d.active;
     tune_session_end(reason); /* tune.c: no-op unless this session set them */
     if (d.active) {
+        stream_gap_rows(); /* collect completed playback minutes before link_end clears the radio history */
         link_end_reason(reason); /* resources.c: an end that is not an orderly stop gets its last 15 s */
         resource_sample("wireless", SAMPLE_END);
     }

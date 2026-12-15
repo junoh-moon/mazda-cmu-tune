@@ -10,6 +10,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agap  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import daemon_rows  # noqa: E402
 
 FIXTURE = Path(sys.argv.pop()).resolve()
 GAP_TEST = Path(sys.argv.pop()).resolve()
@@ -32,6 +34,10 @@ class Agap(unittest.TestCase):
         work = Path(tempfile.mkdtemp(dir=self.root))
         for d in ("state", "aac"):
             (work / d).mkdir(mode=0o700)
+        if extra == ("music",):
+            (work / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+            (work / "phy0").mkdir()
+            (work / "phy0/index").write_text("0\n")
         env = dict(os.environ, WAA_STATE=str(work / "state"), WAA_AAC_DIR=str(work / "aac"), WAA_DIR=str(work),
                    WAA_STREAM_MODE=str(work / "mode"), WAA_AAC_STRIKE=str(work / "strike"), WAA_BOOT_ID="b")
         r = subprocess.run([FIXTURE, "agap", str(self.root / f"{name}.gaps"), *extra], env=env, capture_output=True,
@@ -60,6 +66,55 @@ class Agap(unittest.TestCase):
             self.assertGreaterEqual(rec["l"], 200)
             self.assertEqual(sorted(rec["gaps"]), sorted(w for w in mine if w[1] - w[0] >= rec["l"]), rec)
         return recs, rows
+
+    def test_music_history_after_startup(self):
+        # Ages at agap publication, from the 11 and 14 Dec daemon logs: the
+        # longest zero run ended this many ms before the minute was logged.
+        cases = [(544, 62081), (160, 67550), (1280, 73800), (704, 39750), (224, 18428),
+                 (384, 57051), (672, 37238), (320, 56287), (736, 85139), (320, 73176),
+                 (128, 104165), (544, 57309), (1184, 97675)]
+        for duration, age in cases:
+            at = 300000 - age
+            start = at // 60000 * 60000
+            # Reuse the publisher's real sparse list and CRC, varying just
+            # its minute and zero observation. No matching socket required.
+            header, row = (self.root / "sparse.gaps").read_text().splitlines()
+            fields = row.split()
+            fields[1:3] = [str(start), str(start + 60000)]
+            fields[fields.index("z=0")] = f"z=1,{at-start}/{duration}"
+            (self.root / "music.gaps").write_text(header + "\n" + " ".join(fields) + "\n")
+            lines = self.rows("music", ("music",))
+            air = [l for l in lines if " music_air " in l]
+            self.assertTrue(air, f"no radio history at age {age} ms")
+            self.assertTrue(all(len(l) + 1 <= 383 for l in air))
+            music, = daemon_rows.windows(lines)[0, 1]["music"]
+            self.assertEqual((music["at"], music["ms"], music["end"]), (at, duration, "zero"))
+            self.assertTrue(music["complete"])
+            bins = music["bins"]
+            self.assertLessEqual(bins[0]["offset"], -4000)
+            self.assertGreater(bins[-1]["offset"] + bins[-1]["seen"], 500)
+            self.assertTrue(all(b["good"] == 1 for b in bins))
+            self.assertGreater(len(air), 1)
+            self.assertFalse(daemon_rows.windows(air[:-1])[0, 1]["music"][0]["complete"])
+            self.assertFalse(daemon_rows.windows(air[1:])[0, 1]["music"][0]["complete"])
+
+    def test_music_missing_and_boundary(self):
+        header, row = (self.root / "sparse.gaps").read_text().splitlines()
+        rows = [header]
+        for i, (start, z) in enumerate([(0, "1,59000/544"), (60000, "1,50000/320"),
+                                        (180000, "1,60000/512"), (240000, "1,59990/224"),
+                                        (240000, "1,60001/320")], 1):
+            fields = row.split()
+            fields[:3] = map(str, [i, start, start + 60000])
+            fields[fields.index("z=0")] = "z=" + z
+            rows.append(" ".join(fields))
+        (self.root / "music.gaps").write_text("\n".join(rows) + "\n")
+        lines = self.rows("music", ("music",))
+        events = daemon_rows.windows(lines)[0, 1]["music"]
+        self.assertEqual([(e["at"], e["complete"]) for e in events],
+                         [(110000, False), (240000, True), (299990, False)])
+        self.assertTrue(all(b["state"] == "?" for b in events[0]["bins"]))
+        self.assertTrue(any(b["state"] == "bin" for b in events[-1]["bins"]))
 
     def test_sparse(self):
         recs, _ = self.check("sparse")

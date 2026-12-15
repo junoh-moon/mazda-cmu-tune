@@ -127,7 +127,7 @@ The effective daemon UID owns a mode-0700 directory. The umask is 077. Atomic wr
 | `volatile.snap`, `volatile.snap.1` | Current Linux boot and the preceding captured boot, each at most 64 KiB. Header identifies the boot and capture event. A complete file ends with `[end]`. |
 | `volatile.first`, `volatile.first.1` | First decisive failure captured in the current boot and the previous saved first failure. For a charged session failure, the daemon logs `finish` before it reads the OEM log. The complete first capture becomes readable when the daemon renames it to `volatile.first`. |
 | `oem/` | The stock logger's archived segments (`log_NNNN.tar.gz`, 25-86 KiB), copied raw as `<seq>.<boot UUID>.log_NNNN.tar.gz` while the daemon runs: every segment not kept yet, oldest first, looked at every 30 s when the RAM ring has a new one, at the first failure, at no dial, at exit and by the guard after a death. When the launcher refuses the daemon after its once-per-boot gate (not beside a running daemon or a stop), it runs `waa-daemon --oem-keep` instead: the same keep, a look whenever the ring has a new segment (checked every 2 s), no `daemon.log` rows, until `daemon.stop`. One nice-19 child at a time (30 s limit, no added fsync), never the coordinator. At most 256 KiB a file and 32 MiB in all (oldest kept files go first); none below 8 MiB + 64 KiB free (`.floor` marks a stop). SAVE LOGS takes every final name whole into the private bundle and deletes exactly those after the verified, synced save. Its `collection.txt` lists per boot the segment numbers from `log_0000` up to the newest that it holds neither kept nor from the ring (`wireless_oem_missing.<boot>=0000-0010`) and then `wireless_oem_complete=no` (diagnostic_partial=1), else `wireless_oem_complete=yes`; a boot's lost tail is not visible there. Dot names are copies in progress. A periodic look that only encounters a growing segment retries it silently. Named triggers and mixed `oem_keep` receipts still list `:changed`. |
-| `daemon.log`, `daemon.log.1` | Current log and the sealed older segment, normally up to 2,328 KiB each. A retained older 32 KiB generation leaves its unused share for the active segment within the same combined cap. Both carry monotonic milliseconds. When both are full the sealed segment is dropped by one rename of the current log over it, and the new current log starts with `log_rotated_unexported bytes=<n>` (a power cut right after that rename can lose only this row). At the next admitted startup the daemon reclaims a sealed segment only if its SHA-256 matches the verified USB export receipt. |
+| `daemon.log`, `daemon.log.1` | Current log and the sealed older segment, normally up to 2,496 KiB each. A retained older 32 KiB generation leaves its unused share for the active segment within the same combined cap. Both carry monotonic milliseconds. When both are full the sealed segment is dropped by one rename of the current log over it, and the new current log starts with `log_rotated_unexported bytes=<n>` (a power cut right after that rename can lose only this row). At the next admitted startup the daemon reclaims a sealed segment only if its SHA-256 matches the verified USB export receipt. |
 
 ### Launcher, SAVE LOGS and REMOVE handoff
 
@@ -149,7 +149,8 @@ A short append to the daemon journal rolls back the partial row under the writer
 
 At attempt end, offer suspension, retirement, overflow and exit the daemon collects evidence directly with bounded reads. At a live snapshot check it compares the nonclock headers, shim and AP evidence, kernel tail and decisions. It skips the write and the OEM scan when these match, even if only the OEM log has changed. Each published snapshot uses file sync, rename and directory sync. The previous boot is rotated once when a different boot header is found; relaunch in the same Linux boot leaves the older boot in place. The shim state has a 2 KiB input budget. The two shim log segments share **16 KiB**. The current `log` gets first claim and `log.1` gets the remainder, presented oldest first. The daemon reads up to **4 KiB each** from `hostapd.log` and `dhcp.log`. The snapshot also budgets 4 KiB for daemon decisions, 16 KiB for filtered OEM lines and 8 KiB for filtered kernel lines. Partial lines are discarded. OEM and kernel sections contain a validated timestamp, a known zone or driver, fixed event labels and bounded event fields. Examples include Bluetooth service and connection state, socket errno, process ID on an OOM kill and the BLM clock samples. OEM rows retain the logger level and its source tag when present. Receiver rows also identify severity and module. BDS disconnects retain their outcome, and session and error callbacks retain bounded numeric codes. Each projected row fits in 383 bytes including its newline. Child stderr can contain credentials: child sections retain ordered event names and counts of unclassified lines, and omit arbitrary message arguments. Raw volatile text is withheld if trusted credentials are unavailable. A reset before the first snapshot can leave only the previous boot or no snapshot on first installation.
 
-Budget **4,767,744 B for append logs** (two 2,328 KiB segments; 119 KiB each since 2026-12-06 for the session-start window's own allowance, [Session-start window](#session-start-window)), plus **384 KiB**
+Budget **5,111,808 B for append logs** (two 2,496 KiB segments, including 119 KiB each for the
+[session-start window](#session-start-window) and 168 KiB for [playback history](#playback-history)), plus **384 KiB**
 as a conservative snapshot budget for four exported 64 KiB slots, the pinned BDS incident, and one temporary replacement.
 The DNS allowance adds 96 KiB per segment. SAVE LOGS reserves three copies based on actual file sizes.
 Allow filesystem blocks, small private state and installation files separately. Ordinary rows use a
@@ -995,6 +996,30 @@ touched, and the driver gets no new reads.
   session with a held, a lost and a silent stall), `test_session_start_window_cost`,
   `test_spent_window_allowance_keeps_every_reconnect_row` and `test_stall_air_reader_reads_the_writer`;
   `test_daemon.py` `test_session_start_window_looks_the_connection_up_once` and the redial teardown's end.
+
+## Playback history
+
+`music_air n= at= ms= end=zero|data k=<part>/<parts> b=<bins>` uses the `stall_air` bins above.
+Here `at` is the **end**, not the start. `zero` is the longest run of all-zero device writes
+reported in a completed `agap` record (`at` = record start + `z` offset, `ms` = run duration).
+`data` is a comparison sample: the first eight socket stalls per wireless session lasting at least
+one second, with a retransmission timeout observed and incoming data resuming. They may overlap
+zeros or fall outside playback. Match to arrival gaps and check playing time before comparing.
+Neither a zero nor a stall proves an audible cut; a missing completion does not rule out a send.
+
+The daemon looks back four seconds and forward half a second, requesting one extra 10 ms tick
+on each side for rounding. It uses the existing snapshots only. A recent event waits for a
+covering read, up to 25 s from `at` or until the session ends. The first minute still stays in
+memory until the start window closes. Bins starting before wireless activation and uncovered
+bins show `?`. Records first published after the final read may have only `agap`; they cannot
+use a later session's history. `tools/daemon_rows.py` → `windows(lines)` → `music` marks a
+window `complete` only if all parts and the entire requested interval are present.
+
+The independent allowance is 48 KiB plus 3 B/s. A separate 12 KiB queue drains behind startup
+rows at the same one-row-per-pass limit. Refusals count on the last part of the next admitted
+playback item (`refused`); without another grant that count is lost. Tests: `test_agap.py`
+replays observation delays against synthetic driver records, `swin_test.c` checks timing,
+session and credit boundaries, and `test_storage.py` checks controls and retention.
 
 ## Video window
 

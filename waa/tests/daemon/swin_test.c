@@ -22,6 +22,8 @@ static long long quiet[4][2];
 static int quiet_on;
 static long long sta_v[4] = {1000, 10, 500, 5};
 static int64_t credit = 1 << 30;
+static int64_t music_credit = 1 << 20;
+static long long requested_from, requested_to;
 static char rows[400][400];
 static unsigned nrows;
 static int64_t row_at[400];
@@ -61,6 +63,13 @@ int note_window(const char *fmt, ...)
     va_start(ap, fmt);
     keep("", fmt, ap);
     va_end(ap);
+    return 1;
+}
+int log_music_grant(size_t bytes)
+{
+    if (music_credit < (int64_t)bytes)
+        return 0;
+    music_credit -= (int64_t)bytes;
     return 1;
 }
 int log_window_grant(size_t bytes)
@@ -114,6 +123,8 @@ void swin_netstat(long long v[4])
 long long fwr_history_until(void) { return history_until; }
 int fwr_air(long long from, long long to, struct fwr_air_bin *out, int max, const char **why)
 {
+    requested_from = from;
+    requested_to = to;
     *why = history_why;
     if (history_why)
         return 0;
@@ -412,6 +423,38 @@ int main(void)
     CHECK(strstr(find("stall_air n=11 at=11003300 "), " ms=700 end=sample "), "%s", find("stall_air n=11 at=11003300"));
     CHECK(strstr(find("stall_air n=11 at=11004000 "), " ms=700 end=sample "), "%s", find("stall_air n=11 at=11004000"));
 
+    /* The 90 s start limit and a spent start allowance must not apply to playback. */
+    nrows = 0;
+    now = 11200000;
+    credit = 0;
+    history_until = now - 500;
+    swin_music(now - 100, 320, 0);
+    run(11205000, 0, 0);
+    CHECK(!count("music_air"), "too recent: %s", find("music_air"));
+    history_until = now;
+    run(11207000, 0, 0);
+    CHECK(requested_from == 11195890 && requested_to == 11200410, "range %lld..%lld", requested_from, requested_to);
+    CHECK(count("music_air n=11 at=11199900 ms=320 end=zero ") == 1, "late zero: %s", find("music_air"));
+    music_credit = 0;
+    credit = 1 << 20;
+    swin_music(11201000, 512, 0);
+    run(11210000, 0, 0);
+    CHECK(!count("music_air n=11 at=11201000 ") && credit == 1 << 20, "used another allowance");
+    music_credit = 1 << 20;
+    history_why = "no-read";
+    swin_music(11202000, 224, 0);
+    swin_end();
+    swin_flush();
+    history_why = NULL;
+    swin_music(11203000, 224, 0);
+    swin_accept(now, 1);
+    swin_active(now);
+    swin_music(11203000, 224, 0);
+    swin_music(now + 1000, 224, 0);
+    swin_exit();
+    CHECK(strstr(find("music_air n=11 at=11202000 "), "history=n/a why=no-read refused=1"),
+          "missing history or refusal: %s", find("music_air n=11 at=11202000 "));
+    CHECK(count("music_air ") == 2 && count("swin_end n=12 ") == 1, "stale or future playback crossed sessions");
     printf("swin_test: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
     return failures != 0;
 }

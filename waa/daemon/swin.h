@@ -38,6 +38,7 @@ void swin_active(int64_t now);            /* resources.c link_start: the project
 void swin_end(void);                      /* main.c finish: every session end; the window closes */
 void swin_tick(int64_t *until);           /* main.c, every loop pass: samples, then one queued row at a time */
 void swin_stall(long long at, long long ms, const char *end); /* resources.c stall_end */
+void swin_music(long long at, unsigned ms, int control); /* end of a playback zero run or timeout stall */
 void swin_flush(void);                    /* resources.c link_end: the pending stalls with what exists */
 void swin_exit(void);                     /* main.c, the daemon's exit: everything queued, written now */
 

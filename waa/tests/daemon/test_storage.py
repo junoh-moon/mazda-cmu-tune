@@ -39,7 +39,7 @@ def finished(path, data):
 
 
 class Storage(unittest.TestCase):
-    SEG = 2328 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
+    SEG = 2496 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(os.environ, WAA_PROC=str(self.root / "proc"),
@@ -944,7 +944,7 @@ class Storage(unittest.TestCase):
                ("video.c", ""): (2, ["video"]),  # with and without the clock-minute lag tuple
                ("stream.c", ""): (1, ["stream-aac", "stream-aac2"]),  # their minute forms (changed fields only)
                # the session-start window's granted rows (storage.c log_window_grant): samples, end, stalls
-               ("swin.c", "_window"): (1, ["swin", "swin_end", "stall_air"])}
+               ("swin.c", "_window"): (1, ["swin", "swin_end", "stall_air", "music_air"])}
 
     def test_every_row_kind_the_daemon_writes_is_classified(self):
         """hy4 F2: stream_lowered (the mid-session mode decision) was an ordinary, droppable row. The kinds are
@@ -991,7 +991,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(found["_receipt"] | found["_checkpoint"], self.RECEIPT)
         self.assertEqual(found["_stall_path"], {"stall_path"})
         # The window's rows spend only their own allowance, never the event credit, borrow or surplus.
-        self.assertEqual(found["_window"], {"swin", "swin_end", "stall_air"})
+        self.assertEqual(found["_window"], {"swin", "swin_end", "stall_air", "music_air"})
         # no_dial_archives: the touch screen's answer for a phone that never dialled (car/touch.sh, adv14c codex C3)
         # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
         # and stream-aac2 are of theirs
@@ -1688,7 +1688,7 @@ class Storage(unittest.TestCase):
         end = w["end"]
         accept, start = int(end["at"]), int(end["at"]) + 600
         # RAM only while it is open: every window row is written at or after its close
-        written = [int(r.split()[0]) for r in lines if r.split()[1] in ("swin", "swin_end", "stall_air")]
+        written = [int(r.split()[0]) for r in lines if r.split()[1] in ("swin", "swin_end", "stall_air", "music_air")]
         self.assertGreaterEqual(min(written), accept + 60000)
         self.assertEqual((end["act"], end["end"], end["slots"]), ("600", "time", "600/600"))
         self.assertRegex(end["b"], r"^on:59[0-9]$")
@@ -1709,6 +1709,10 @@ class Storage(unittest.TestCase):
         self.assertTrue(any(b["ps"] and b["ps"][0] == 1 for b in ats[10200]["bins"]), ats[10200]["bins"])
         self.assertTrue(any(b["good"] for b in ats[10200]["bins"]))
         self.assertTrue(any(b["result"] and b["result"] >> 24 == 3 for b in ats[20400]["bins"]), ats[20400]["bins"])
+        controls = {s["at"] - start: s for s in w["music"] if s["end"] == "data"}
+        self.assertIn(23500, controls)
+        self.assertNotIn(12000, controls)  # no timeout
+        self.assertTrue(controls[23500]["complete"])
         # the existing rows stay: three stall rows and the paths
         self.assertGreaterEqual(sum(r.split()[1] == "stall" for r in lines), 3)
         # the window's code holds no write of its own: rows only through the writer, no sync
@@ -2547,6 +2551,12 @@ class Storage(unittest.TestCase):
         swin = re.search(r"enum \{ SWIN_BURST = (\d+), SWIN_PER_SEC = (\d+) \};", source)
         self.assertIsNotNone(swin, "price the session-start window's allowance to retention")
         sealed -= int(swin[1]) + 36000 * int(swin[2])
+        music = re.search(r"enum \{ MUSIC_BURST = (\d+), MUSIC_PER_SEC = (\d+) \};", source)
+        self.assertIsNotNone(music, "price music history independently of the start window")
+        sealed -= int(music[1]) + 36000 * int(music[2])
+        # A previous burst can still be waiting in RAM at rotation.
+        writer = (Path(__file__).resolve().parents[2] / "daemon/swin.c").read_text()
+        sealed -= int(re.search(r"music_buf\[(\d+)\]", writer)[1])
         # Preserve at least 1.8 B/s for keeper, AP and teardown receipts
         # and the rotation marker, beyond one worst-case minute count.
         hours = sealed / (int(consts[4]) + count * 1000 / alone + 1.8) / 3600
@@ -3586,7 +3596,7 @@ class Storage(unittest.TestCase):
         window, and no row of the window at all (the refusals count on the next granted window row)."""
         def kinds(rows):
             return collections.Counter((r.split()[0], r.split()[1]) for r in rows
-                                       if r.split()[1] not in (b"swin", b"swin_end", b"stall_air"))
+                                       if r.split()[1] not in (b"swin", b"swin_end", b"stall_air", b"music_air"))
         _, base = self.car_session(30, reconnect=True)
         self.setUp()
         self.env.update(FIXTURE_SWIN="1", FIXTURE_SWIN_SPENT="1")

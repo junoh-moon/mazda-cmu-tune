@@ -51,6 +51,7 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "stream.h"
+#include "swin.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -2103,6 +2104,14 @@ void stream_gap_rows(void)
             if (ad && sscanf(ad, " ad=%u/%u", &offset, &frames) == 2)
                 width += snprintf(head + width, sizeof head - (size_t)width, " ad=%u/%u", offset, frames);
             if (p) sscanf(p, " p=%600[0-9A-Za-z_-]", pairs);
+            /* gaps.c: the longest zero run ends at an offset from this record's
+               start, including when the run began in the previous minute. */
+            unsigned runs, duration;
+            char extra;
+            if (from >= 0 && to >= from && to - from <= 60000 &&
+                sscanf(z, "%u,%u/%u%c", &runs, &offset, &duration, &extra) == 3 &&
+                runs && offset <= to - from && duration >= 50)
+                swin_music(from + offset, duration, 0);
         }
         if (width < 0 || (size_t)width >= sizeof head) continue;
         size_t len = strcmp(list, "-") ? strlen(list) : 0, plen = strlen(pairs);

@@ -5879,10 +5879,20 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.logged("wlfw fx=")
         self.wait_for_radio_probe()
         self.logged("radio_coex bt_coex_state=")
+        # gaps.c: completed record first visible at disconnect. The old
+        # 132-byte driver node is still identifiable until link_end clears it.
+        (state.parent / "gaps").write_text(
+            f"gaps=1 pid=4242 rseq=2\n2 {start+1000} {start+2000} 1000 0 0 0 200 0 1 0 - q=0/0/0 z=1,500/320\n")
         tcp.close()
         self.logged("finish reason=disconnected")
         self.logged("fwgate n=")
+        for _ in range(60):
+            if " music_air " in self.log():
+                break
+            self.advance(.05)
         log = self.log()
+        self.assertIn(f" music_air n=1 at={start+1500} ms=320 end=zero history=n/a why=legacy-132", log)
+        self.assertEqual(log.count(" agap r=2 "), 1)
         self.assertRegex(log, r" link kbps=[^\n]* hfp=")
         self.assertIn(" agap r=1 ", log)
         self.assertIn(" video_session transport=wireless sid=1 ended=0 starts=1 frames=30/30", log)

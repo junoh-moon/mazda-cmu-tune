@@ -227,8 +227,10 @@ static void enqueue(struct outbox *q, row_fn row, const void *ctx)
             q->refused++;
         return;
     }
-    if (!start_q.tail && !music_q.tail)
-        drain_at = wpp_now_ms() + SWIN_DRAIN_MS; /* never in the pass that queued it */
+    /* A fresh start takes priority over old music. Do not inherit that
+       queue's expired deadline and write the start in its closing pass. */
+    if (!start_q.tail && (q == &start_q || !music_q.tail))
+        drain_at = wpp_now_ms() + SWIN_DRAIN_MS;
     for (unsigned r = 0; r < rows; r++) {
         row(ctx, r, line, sizeof line);
         size_t n = strlen(line);

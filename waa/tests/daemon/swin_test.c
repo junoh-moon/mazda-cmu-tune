@@ -455,6 +455,26 @@ int main(void)
     CHECK(strstr(find("music_air n=11 at=11202000 "), "history=n/a why=no-read refused=1"),
           "missing history or refusal: %s", find("music_air n=11 at=11202000 "));
     CHECK(count("music_air ") == 2 && count("swin_end n=12 ") == 1, "stale or future playback crossed sessions");
+
+    /* A reconnect can leave a playback batch pending while the next
+       start samples. Its expired drain deadline must not write the new
+       window in the same pass that closes it. */
+    nrows = 0;
+    now = 12000000;
+    swin_accept(now, 1);
+    swin_active(now);
+    run(12065000, 0, 0);
+    history_until = now;
+    swin_music(now - 1000, 320, 0);
+    swin_end();
+    swin_flush();
+    swin_accept(now, 1);
+    nrows = 0;
+    now += SWIN_MS;
+    swin_tick(NULL);
+    CHECK(!nrows, "reconnect wrote a fresh start row at close: %s", rows[0]);
+    run(now + 3000, 0, 0);
+    CHECK(count("music_air n=13 ") == 1 && count("swin_end n=14 ") == 1, "queued playback lost at reconnect");
     printf("swin_test: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
     return failures != 0;
 }

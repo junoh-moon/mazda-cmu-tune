@@ -34,7 +34,7 @@ class Agap(unittest.TestCase):
         work = Path(tempfile.mkdtemp(dir=self.root))
         for d in ("state", "aac"):
             (work / d).mkdir(mode=0o700)
-        if extra == ("music",):
+        if extra[:1] == ("music",):
             (work / "ieee80211/phy0/wl12xx").mkdir(parents=True)
             (work / "phy0").mkdir()
             (work / "phy0/index").write_text("0\n")
@@ -101,7 +101,7 @@ class Agap(unittest.TestCase):
     def test_music_missing_and_boundary(self):
         header, row = (self.root / "sparse.gaps").read_text().splitlines()
         rows = [header]
-        for i, (start, z) in enumerate([(0, "1,59000/544"), (60000, "1,50000/320"),
+        for i, (start, z) in enumerate([(0, "1,59000/544"), (60000, "1,50000/320"), (180000, "1,100/320"),
                                         (180000, "1,60000/512"), (240000, "1,59990/224"),
                                         (240000, "1,60001/320")], 1):
             fields = row.split()
@@ -112,9 +112,12 @@ class Agap(unittest.TestCase):
         lines = self.rows("music", ("music",))
         events = daemon_rows.windows(lines)[0, 1]["music"]
         self.assertEqual([(e["at"], e["complete"]) for e in events],
-                         [(110000, False), (240000, True), (299990, False)])
+                         [(110000, False), (180100, True), (240000, True), (299990, False)])
         self.assertTrue(all(b["state"] == "?" for b in events[0]["bins"]))
         self.assertTrue(any(b["state"] == "bin" for b in events[-1]["bins"]))
+        missed = daemon_rows.windows(self.rows("music", ("music", "miss")))[0, 1]["music"]
+        self.assertEqual([e["complete"] for e in missed], [False, True, False, False])
+        self.assertTrue(any(b["state"] == "?" for b in missed[2]["bins"]))
 
     def test_sparse(self):
         recs, _ = self.check("sparse")

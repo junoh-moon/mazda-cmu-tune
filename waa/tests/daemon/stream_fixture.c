@@ -3362,7 +3362,7 @@ static void h23(void)
  * session and moves the base, also when the next offer has already started. */
 /* test_agap.py: the preload's gap file (gap_test's) read by the daemon twice (the second read prints nothing new);
  * lost: only its first record, then only its third, then the first of another process */
-static void music_case(const char *file)
+static void music_case(const char *file, int miss)
 {
     /* Real reader and writer; synthetic history per patches/wl12xx_diag.s (WTR2/WSH1).
        One successful peer completion per bin. Time advances in 10 s reads, just
@@ -3376,6 +3376,8 @@ static void music_case(const char *file)
     swin_accept(writer_clock, 1);
     swin_active(writer_clock);
     for (; writer_clock <= 300000; writer_clock += 10000) {
+        if (miss && (writer_clock == 240000 || writer_clock == 250000))
+            continue;
         uint32_t w[34 + 32 * 12] = {0};
         memcpy(w, "WTR2", 4);
         w[2] = (uint32_t)(writer_clock / 10);
@@ -3684,7 +3686,7 @@ int main(int argc, char **argv)
     else if (argc > 1 && !strcmp(argv[1], "h5"))
         h5();
     else if (argc > 3 && !strcmp(argv[1], "agap") && !strcmp(argv[3], "music"))
-        music_case(argv[2]);
+        music_case(argv[2], argc > 4 && !strcmp(argv[4], "miss"));
     else if (argc > 2 && !strcmp(argv[1], "agap"))
         agap_case(argv[2], argc > 3 && !strcmp(argv[3], "lost"));
     else if (argc > 1 && !strcmp(argv[1], "lategap"))

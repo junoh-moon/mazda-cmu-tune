@@ -403,6 +403,13 @@ class Install(unittest.TestCase):
                     check=True, capture_output=True, text=True).stdout.replace('packaging/', '').split():
                 p.write_bytes(subprocess.run(['git', '-C', str(REPO), 'show', '%s:./packaging/%s' % (REFERENCE, p.name)],
                                              check=True, capture_output=True).stdout)
+        # The reference installer predates four-part test builds. Compare the
+        # payload variants at its version so installed.txt stays comparable.
+        # test_rebaseline covers the current version and four-part installs.
+        version = subprocess.check_output(
+            ['git', 'show', '%s:./packaging/bundle-version' % REFERENCE], cwd=REPO)
+        for fixture in (old, self.i):
+            (fixture.bundle / 'bundle-version').write_bytes(version)
         r_old = old.install()
         r_new = self.i.install()
         free = lambda text: re.sub(r'storage_available_kib=\d+', 'storage_available_kib=N', text)  # host disk
@@ -471,6 +478,7 @@ class Install(unittest.TestCase):
         for name, (payload, text) in cases.items():
             with self.subTest(case=name):
                 i = self.fixture()
+                (i.bundle / 'bundle-version').write_bytes(version)
                 if payload is None:
                     (i.bundle / 'waa').write_text('not a folder')
                 else:

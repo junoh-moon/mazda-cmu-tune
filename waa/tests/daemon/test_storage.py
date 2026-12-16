@@ -1779,6 +1779,13 @@ class Storage(unittest.TestCase):
         self.assertEqual((capped["wlim"], capped["worst"]), ("1", "0/4"))
         self.assertEqual((held["due"], lost["due"]), ("-1", "-1"))  # probe timer and overdue wrap
         self.assertEqual((timer["good"], timer["due"], timer["ack"]), ("700", "1900", "1900"))
+        # The timer sample is the last one before the queue falls. Pair it with
+        # the initial write queue, not the empty queue at recovery or log flush.
+        self.assertEqual(timer["sock"], "1800/204/1/10")
+        self.assertEqual(timer.get("tcp_tx"), "200/858/1/8/2/1/1/30/0")
+        self.assertEqual(lost.get("tcp_tx"), "351/351/2/2/0/3/1/0/600")
+        for path in (held, capped):
+            self.assertNotIn("tcp_tx", path)
         self.assertEqual([r["pic"] for r in paths], ["1840", "3150", "2150", "-1"])
 
     def test_recovery_at_minute_flush_keeps_later_ack_and_picture(self):

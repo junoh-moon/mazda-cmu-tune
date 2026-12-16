@@ -147,6 +147,7 @@ static size_t diag_pending;
 static struct {
     int on;
     unsigned state, retransmits, backoff, options, unacked, dr, ar, total, timer, expires, wqueue, rmem;
+    unsigned sacked, lost, retrans, last_sent, cwnd;
 } fx;
 static unsigned diag_queries, fw_reads;
 static int direct_fw_files, direct_ps_samples;
@@ -363,6 +364,11 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
         info[0] = fx.state | fx.retransmits << 16;
         info[1] = fx.backoff | fx.options << 8;
         info[6] = fx.unacked;
+        info[7] = fx.sacked;
+        info[8] = fx.lost;
+        info[9] = fx.retrans;
+        info[11] = fx.last_sent;
+        info[20] = fx.cwnd;
         info[13] = fx.dr;
         info[14] = fx.ar;
         info[25] = fx.total;
@@ -666,6 +672,7 @@ static void tcp_scenario(int64_t t, int stopped)
     fx.dr = fx.ar = 0;
     fx.unacked = 1;
     fx.retransmits = fx.backoff = 0;
+    fx.sacked = fx.lost = fx.retrans = fx.last_sent = fx.cwnd = 0;
     fx.total = t >= 23500 ? 103 : 100;
     fx.rmem = 2048;
     /* the phone's frames the car received (rx_packets) and their duplicates (rx_duplicates): 30 a 100 ms while
@@ -699,7 +706,12 @@ static void tcp_scenario(int64_t t, int stopped)
         path_history(dbg, (unsigned)t);
         fx.timer = held ? 4 : lost ? 1 : 0;
         fx.expires = held ? 70 : lost ? 42949663 : 0;
-        fx.wqueue = 0;
+        fx.wqueue = lost ? 351 : 0;
+        if (lost) {  /* Synthetic loss state. A retransmission is still outstanding. */
+            fx.cwnd = 2;
+            fx.lost = 3;
+            fx.retrans = 1;
+        }
         if (t >= 30400 && t < 32500) {
             fx.dr = (unsigned)(t - 30400);
             fx.ar = t >= 31200 ? 0 : fx.dr; /* even a duplicate ACK refreshes this age */
@@ -707,6 +719,16 @@ static void tcp_scenario(int64_t t, int stopped)
             fx.expires = fx.timer ? (unsigned)(32300 - t) : 0;
             fx.unacked = fx.timer ? 2 : 0;
             fx.wqueue = fx.timer ? 200 : 0;
+            if (t == 32200) {
+                /* Stock 3.0.35 under QEMU, two local sockets, two segments
+                   received out of order. Times and transition are synthetic. */
+                fx.unacked = 10;
+                fx.wqueue = 858;
+                fx.sacked = 2;
+                fx.lost = fx.retrans = fx.retransmits = 1;
+                fx.last_sent = 30;
+                fx.cwnd = 8;
+            }
             fx.backoff = 1;
         }
     }

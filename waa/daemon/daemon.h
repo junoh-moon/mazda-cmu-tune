@@ -100,11 +100,11 @@ void bca_aa_drop_connected(void);                   /* bus.c */
 /* The receiver's connection, found once in /proc/net/tcp; its receive queue by inet_diag (-1 none). */
 long receiver_rxq(void);
 /* The TCP_INFO of the latest receiver_rxq answer (valid 0: none; rtt, rttvar and rto in microseconds;
-   last_data_recv and last_ack_recv: ms since the last data segment and the last ACK from the phone). */
+   last_data_sent, last_data_recv and last_ack_recv in ms since the respective TCP event). */
 struct tcp_now {
     int valid;
     unsigned retransmits, rto_us, unacked, lost, retrans, rtt_us, rttvar_us, cwnd, total_retrans;
-    unsigned backoff, options, last_data_recv, last_ack_recv, wqueue;
+    unsigned backoff, options, last_data_recv, last_ack_recv, wqueue, sacked, last_data_sent;
     int expires_ms;  /* type 1 and within TCP_RTO_MAX, -1 otherwise */
 };
 const struct tcp_now *receiver_tcp(void);

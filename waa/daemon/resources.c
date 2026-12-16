@@ -1265,8 +1265,10 @@ static void tcp_info_parse(struct tcp_now *n, const unsigned char *a, const unsi
             n->options = t[5];
             n->rto_us = v[2];
             n->unacked = v[6];
+            n->sacked = v[7];
             n->lost = v[8];
             n->retrans = v[9];
+            n->last_data_sent = v[11];
             n->last_data_recv = v[13];
             n->last_ack_recv = v[14];
             n->rtt_us = v[17];
@@ -1497,7 +1499,8 @@ struct stall {
        the second before it. */
     char gate[34];
     long long detected, socket_at, due, ack, ack_from;
-    unsigned socket_rto, socket_bo, socket_una;
+    unsigned initial_wqueue;
+    struct tcp_now socket;
     long long pic;
 };
 static struct {
@@ -1548,9 +1551,7 @@ static void stall_track(long long now, const struct tcp_now *t)
     }
     if (!s->socket_at || (s->ack < 0 && t->expires_ms >= 0)) {
         s->socket_at = now;
-        s->socket_rto = t->rto_us / 1000;
-        s->socket_bo = t->backoff;
-        s->socket_una = t->unacked;
+        s->socket = *t;
         s->due = t->expires_ms >= 0 ? now - s->at + t->expires_ms : -1;
     }
     st.total = t->total_retrans;
@@ -1573,6 +1574,7 @@ static void stall_begin(int64_t now, const struct tcp_now *t)
     st.s.dr[0] = t->last_data_recv;
     st.s.ar[0] = t->last_ack_recv;
     st.s.una[0] = t->unacked;
+    st.s.initial_wqueue = t->wqueue;
     st.s.fw[0] = st.s.fw[1] = st.s.hq = -1;
     /* the retransmissions since the second before (the ring's previous sample): those before the detection */
     st.total0 = t->total_retrans;
@@ -1761,9 +1763,16 @@ static int stall_path_row(const struct stall *s)
         snprintf(good, sizeof good, " good=%d", path.good);
     if (s->ack >= 0)
         snprintf(ack, sizeof ack, " ack_from=%lld ack=%lld", s->ack_from, s->ack);
-    return note_stall_path("stall_path at=%lld ms=%lld end=%s sock=%lld/%u/%u/%u due=%lld%s%s%s%s%s pic=%lld",
-                           s->at, s->ms, s->end, s->socket_at - s->at, s->socket_rto, s->socket_bo,
-                           s->socket_una, s->due, radio, worst, path.limited ? " wlim=1" : "", good, ack, s->pic);
+    const struct tcp_now *t = &s->socket;
+    char tx[112] = "";
+    /* A larger write queue can be unsent bytes. Keep the in-flight counters
+       from the same sample as the deadline, before the observed queue drop. */
+    if (s->rtm)
+        snprintf(tx, sizeof tx, " tcp_tx=%u/%u/%u/%u/%u/%u/%u/%u/%u", s->initial_wqueue, t->wqueue,
+                 t->retransmits, t->cwnd, t->sacked, t->lost, t->retrans, t->last_data_sent, t->last_ack_recv);
+    return note_stall_path("stall_path at=%lld ms=%lld end=%s sock=%lld/%u/%u/%u due=%lld%s%s%s%s%s pic=%lld%s",
+                           s->at, s->ms, s->end, s->socket_at - s->at, t->rto_us / 1000, t->backoff,
+                           t->unacked, s->due, radio, worst, path.limited ? " wlim=1" : "", good, ack, s->pic, tx);
 }
 
 static void stall_rows(void)

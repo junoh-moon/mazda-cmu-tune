@@ -138,10 +138,6 @@ def check_stock_skip():
 
 
 def check_tracked_g11():
-    # Only the candidate needs the compatibility switch for the garage exit hold and confirmed park heading.
-    # The candidate also replays with the GPS lag shift off (aa-dr/validation/GPS_LAG_SHIFT_2026-12-11.md)
-    # and the wheel scale off: the previous release has neither, so this comparison is the proof that off
-    # is byte-identical to it.
     tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s|%s" "${G11_BASE_ARGS:-}" '
                               '"${G11_CAND_ARGS:-}" "$REL_PREVIOUS_TAG"'],
                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
@@ -153,7 +149,12 @@ def check_tracked_g11():
     lower = [p for p in rb.aadr_pins(bundle)
              if rb.mrz.version_key(p) < rb.mrz.version_key(bundle)]
     prev = 'v' + lower[-1] if lower else '(none)'
-    check(tracked == '--g3-garage on|--g3-garage on --position-shift off --wheel-scale off|' + prev,
+    # AA DR 1.0.26 (f0fb3e31, replay_beta.cpp) enabled both corrections by default.
+    # Disable them on the candidate only when the baseline predates them.
+    candidate = '--g3-garage on'
+    if lower and rb.mrz.version_key(lower[-1]) < rb.mrz.version_key('1.0.26'):
+        candidate += ' --position-shift off --wheel-scale off'
+    check(tracked == '--g3-garage on|' + candidate + '|' + prev,
           'release.conf sets the candidate G11 arguments against %s, the newest pin below %s (%r)'
           % (prev, bundle, tracked))
 

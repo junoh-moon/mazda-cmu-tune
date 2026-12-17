@@ -6,8 +6,8 @@ own routines executed side by side on ARM (unicorn) with the same inputs:
     stock private data, skbs, calls and bus traffic (one 264-byte read, one 4-byte write);
   - the read-only node: registration (its file operations), one complete 132-byte record per open,
     host residence across the jiffies wrap, the oldest outstanding id's age, short buffer and fault
-    keep the interval, the next read starts a new one; the cached-image witness (0x107 stock image);
-  - the ten fixed-field selectors: the request (CMD_READ_MEMORY, address, width) in the driver's
+    keep the interval, the next read starts a new one; the cached-image witness (0x10f stock image);
+  - the eleven fixed-field selectors and the request (CMD_READ_MEMORY, address, width) in the driver's
     own buffer, the reply's value kept; ACX ids outside the diagnostic range as stock; a role or
     image that is not admitted is refused before any bus access;
   - add-peer: all 256 WME/mask/max-SP/result cases build the same command bytes as stock; only a
@@ -373,7 +373,7 @@ check('history: failures and retried successes at one tick keep its worst in one
 w = r['words']
 check('node: short buffer -EMSGSIZE, fault -EFAULT (interval kept), one record per open', r['short'] and r['fault'] and r['once'])
 check('node: header: magic, power-save bitmap, now, features (no witness without a cached image), serial, its time',
-      w[:8] == (int.from_bytes(b'WTR2', 'little'), 4, 119, 7, 3, 118, 0, 16), w[:8])
+      w[:8] == (int.from_bytes(b'WTR2', 'little'), 4, 119, 15, 3, 118, 0, 16), w[:8])
 check('node: host residence across the jiffies wrap (sum, max) and the oldest outstanding id age',
       w[24:29] == (sum(range(13, 29)), 0, 28, 0, 135), w[24:29])
 check('node: completion buckets, value sum, max/invalid/ACKs', list(w[14:24]) == [[0, 1, 3, 8, 9, 4, 2, 5, 6, 7, 0, 3, 0, 0, 0, 0].count(i) for i in range(9)] + [1]
@@ -381,8 +381,8 @@ check('node: completion buckets, value sum, max/invalid/ACKs', list(w[14:24]) ==
 check('node: TX completion during a faulting copy is in the next interval', r['next'] and
       r['w2'][6:14] == (1, 1, 53, 0, 53, 0, 3, 3 << 8) and
       r['w2'][14:24] == (1,) + (0,) * 9 and r['w2'][29:32] == (27, 0, 27), r['w2'])
-check('node: bit 2 advertises the hold read, with stock (0x107) or comparator (0x207) witness',
-      r['witness_stock'] == 0x107 and r['witness_cmp'] == 0x207, (hex(r['witness_stock']), hex(r['witness_cmp'])))
+check('node: bits 2 and 3 advertise hold and power-save eligibility, with stock (0x10f) or comparator (0x20f) witness',
+      r['witness_stock'] == 0x10f and r['witness_cmp'] == 0x20f, (hex(r['witness_stock']), hex(r['witness_cmp'])))
 print(f'     (completion fold: {r["steps"]} instruction visits for 16 records)')
 
 
@@ -428,7 +428,7 @@ def routed_to(u, selector, target):
     return u.reg_read(UC_ARM_REG_PC) == target, registers
 
 
-for lo, hi in ((0x48, 0xef), (0xfa, 0xff)):
+for lo, hi in ((0x48, 0xef), (0xfb, 0xff)):
     check(f'fields: ordinary ACX ids {lo:#04x}..{hi:#04x} follow stock',
           all((copy := routed_to(cu, sel, INTERROGATE))[0] and copy == routed_to(su, sel, INTERROGATE)
               for sel in range(lo, hi + 1)))
@@ -462,13 +462,22 @@ check('fields: 0xf9 reads just 64 bytes of AP failure state, 12-byte request, 76
       and get(cu, cu.reg_read(UC_ARM_REG_SP)) == 76)
 
 
+# AP firmware 7.3.10.0.142, 0xe71e/0xdd10 (registration), 0xddf0/0xde6c (eligibility).
+# The command always returns a fixed range, regardless of any bytes from the caller.
+reached, args = routed_to(cu, 0xfa, SEND)
+check('fields: 0xfa reads only the 24-byte AP power-save masks, 12-byte request, 36-byte response',
+      reached and args == (0x80000, 10, 0x90000, 12)
+      and bytes(cu.mem_read(0x90004, 572)) == struct.pack('<II', 0x20007b28, 24) + bytes(564)
+      and get(cu, cu.reg_read(UC_ARM_REG_SP)) == 36)
+
+
 def refused_before_bus():
     def stop(u, pc, size, _):
         if pc == SEND:
             raise AssertionError('reached the mailbox')
     h = cu.hook_add(UC_HOOK_CODE, stop)
     try:
-        return all(field(cu, sel, 0x1bc20, (INTERROGATE,))[0] == 0xffffffa1 for sel in (0xf0, 0xf9))
+        return all(field(cu, sel, 0x1bc20, (INTERROGATE,))[0] == 0xffffffa1 for sel in (0xf0, 0xf9, 0xfa))
     finally:
         cu.hook_del(h)
 

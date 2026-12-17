@@ -2053,7 +2053,7 @@ class Storage(unittest.TestCase):
             self.assertNotIn("00000", row)
         self.assertTrue(any(" rd=0/0" in row and "/-/" in row for row in wlfw), wlfw)
 
-    def hold_session(self, features, expected):
+    def hold_session(self, features, expected, permits=0):
         node = bytearray(132)
         node[0:4] = b"WTR2"
         node[12:16] = features.to_bytes(4, "little")
@@ -2063,7 +2063,7 @@ class Storage(unittest.TestCase):
         (self.root / "sys/phy0/index").write_text("0\n")
         _, _, rows = self.tcp_stall_session("disconnected", {
             "FIXTURE_NL80211": "1", "WAA_IEEE80211_SYS": str(self.root / "sys"), "WAA_RADIO_PICK": "/nonexistent",
-            "FIXTURE_HOLD": str(expected)})
+            "FIXTURE_HOLD": str(expected), "FIXTURE_PERMIT": str(permits)})
         self.assertTrue(any(r.startswith("fwgate n=") for r in rows), rows)
         stalls = [r for r in rows if r.startswith("stall ")]
         self.assertEqual(len(stalls), 3, rows)
@@ -2078,9 +2078,38 @@ class Storage(unittest.TestCase):
             self.assertEqual((limit, peer), (100, slot))
         self.assertNotIn("hold", empty)
 
+    def test_stall_ptx_for_a_queued_peer_without_a_retry_hold(self):
+        first, suspended, empty = self.hold_session(0x10f, 2, 1)
+        row = dict(x.split("=", 1) for x in first.split()[1:])
+        _, done, _, held = map(int, row["hold"].split("/"))
+        begin, end, slot, allowed = map(int, row["ptx"].split("/"))
+        self.assertEqual((held, slot, allowed), (0, 3, 0))
+        self.assertTrue(done <= begin <= end < int(row["ms"]), first)
+        self.assertNotIn(" ptx=", suspended)
+        self.assertNotIn(" ptx=", empty)
+
+    def test_stall_ptx_can_be_open_with_cached_power_save(self):
+        self.env["FIXTURE_ALLOW"] = "1"
+        first, _, _ = self.hold_session(0x10f, 2, 1)
+        self.assertIn(" ps=1", first)
+        self.assertRegex(first, r" ptx=\d+/\d+/3/1 ")
+        self.assertLessEqual(len(first.split(" fx=")[1].split(" gate=")[0]), self.WIDTH["fx"])
+
+    def test_stall_ptx_skips_a_clear_host_queue(self):
+        self.env["FIXTURE_NO_BACKLOG"] = "1"
+        first, _, _ = self.hold_session(0x10f, 2)
+        self.assertIn(" hold=", first)
+        self.assertNotIn(" ptx=", first)
+
+    def test_stall_ptx_omits_ambiguous_registration(self):
+        self.env["FIXTURE_TWO_PEERS"] = "1"
+        self.assertFalse(any(" ptx=" in r for r in self.hold_session(0x10f, 2, 1)))
+
+
+
     def test_stall_hold_ends_before_the_next_poll(self):
         self.env["FIXTURE_END_AT_READ"] = "1"
-        early, later, empty = self.hold_session(0x107, 2)
+        early, later, empty = self.hold_session(0x10f, 2)
         self.assertIn(" ms=800 ", early)
         self.assertNotIn(" hold=", early)
         self.assertIn(" hold=", later)

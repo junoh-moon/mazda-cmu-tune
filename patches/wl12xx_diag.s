@@ -326,7 +326,7 @@ register_diag:
 @ and rotated under the driver mutex. A failed user copy leaves that snapshot pending while
 @ completions accumulate in the new interval. Short buffer: -EMSGSIZE, nothing lost.
 @ Record (little-endian words): magic "WTR2", the AP power-save bitmap (wl+0xc68), now (jiffies),
-@ features|witness (bits 0-1 as before, bit 2 AP hold read; 0x100 the cached firmware is stock, 0x200
+@ features|witness (bits 0-1 as before, bit 2 AP hold, bit 3 PS eligibility; 0x100 the cached firmware is stock, 0x200
 @ the comparator image), the private tail's first 80 bytes, residence sum lo/hi/max/max's status,
 @ the oldest outstanding TX id's age (jiffies), airtime sum lo/hi/max, the longest frame's rate.
 reader:
@@ -369,7 +369,7 @@ take_snapshot:
     adr lr,reader_cache_done
     b cache_id
 reader_cache_done:
-    orr r1,r0,#7
+    orr r1,r0,#15
     pop {r3,lr}
     str r1,[r3,#12]
     add r2,r3,#16
@@ -534,14 +534,14 @@ peer_format:
     .balign 4
 
 @ The testmode interrogate call (stock .text 0x1bc1c, a BL to wl1271_cmd_interrogate(wl, id, buf,
-@ len), mutex held, chip awake): ordinary ACX ids go to the stock function; selectors 0xf0-0xf9 read
+@ len), mutex held, chip awake): ordinary ACX ids go to the stock function; selectors 0xf0-0xfa read
 @ one fixed firmware field with CMD_READ_MEMORY (10) into the driver's own 0x240-byte
 @ buffer. The caller cannot name an address, a length or data. Only while the cached firmware is
 @ an admitted image; anything else: -EOPNOTSUPP before any bus access.
 fixed_row:
     cmp     r1, #0xf0
     blo     wl1271_cmd_interrogate
-    cmp     r1, #0xf9
+    cmp     r1, #0xfa
     bhi     wl1271_cmd_interrogate
     sub     r1, r1, #0xf0
     cmp     r3, #0x240
@@ -569,9 +569,12 @@ zero_buffer:
     movne   r4, #4
     cmp     r1, #9
     moveq   r4, #64                @ AP failure threshold, peer flags and timers
+    cmp     r1, #10
+    moveq   r4, #24                @ AP power-save eligibility and registration
     str     r4, [r2, #8]
-    moveq   r4, #76                @ 12-byte header + 64 bytes
-    movne   r4, #16
+    cmp     r4, #4
+    addhi   r4, r4, #12            @ 12-byte header + 64 or 24 bytes
+    movls   r4, #16
     str     r4, [sp]
     mov     r3, #12
     mov     r1, #10
@@ -586,6 +589,7 @@ fields:     @ gate word, device clock, last clear, arm, beacon failure streak, p
     .word   0x20007f4c, 0x20007980, 0x20009904
     .word   0x0000de5c, 0x00019318  @ first code word at the psi and tim edits
     .word   0x20009104              @ 7.3.10.0.142 AP failure state (0x25cd0, 0x25dec)
+    .word   0x20007b28              @ AP peer masks (0xddf0, 0xe71e, 0xdd10)
 
 @ Which firmware image the driver cached (r0 = wl; mutex held): r0 = 0x100 stock or psi,
 @ 0x200 tim, 0 unexpected length or bytes at tim's edit. The on-chip code words are separate.

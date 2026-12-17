@@ -64,7 +64,8 @@ static long long now_ms;
 static volatile struct {
     long long now, last_gate, gate_reads, gate_messages, id_attempts[2];
     uint32_t reply_seq;
-    int release_error;
+    int release_error, ptx_reads;
+    long long hold_until;
 } *worker;
 static long long gate_at;
 static pid_t fixture_pid;
@@ -211,7 +212,7 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (n != 48 || g16(q + 4) != FAMILY || q[16] != 45 || g32(q + 24) != 0 /* phy0 */ || g32(q + 36) != 2)
         return 0;
     unsigned sel = g32(q + 44) - 0xf0;
-    if (sel > 9)
+    if (sel > 10 || (sel == 10 && getpid() != fixture_pid && strcmp(mode, "stall")))
         abort();
     unsigned attempt = sel == 7 || sel == 8 ? (unsigned)++worker->id_attempts[sel - 7] : 0;
     int no_id = (attempt == 1 && !strcmp(mode, "transient")) ||
@@ -273,8 +274,9 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     uint8_t *d = out + 28;
     /* Installer fixed_row table (dcd8bf8f): 0xf7 and 0xf8. The public
        signatures (git show 98b3038b:PHASE1_KO.md, line 174) identify the simulated image. */
-    uint32_t addr = sel == 7 ? 0x0000de5c : sel == 8 ? 0x00019318 : sel == 9 ? 0x20009104 : fwr_addr[sel];
-    unsigned width = sel == 9 ? 64 : sel >= 7 ? 4 : fwr_width[sel];
+    uint32_t addr = sel == 7 ? 0x0000de5c : sel == 8 ? 0x00019318 : sel == 9 ? 0x20009104 :
+                    sel == 10 ? 0x20007b28 : fwr_addr[sel];
+    unsigned width = sel == 10 ? 24 : sel == 9 ? 64 : sel >= 7 ? 4 : fwr_width[sel];
     p16(d, 10), p16(d + 2, 1), p32(d + 4, addr + !strcmp(mode, "echo")), p32(d + 8, width);
     uint32_t word = field_values ? field_values[sel] : value;
     if (sel == FWR_GATE && !strcmp(mode, "rows-changes"))
@@ -284,6 +286,18 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (sel == 8)
         word = !strcmp(mode, "psi-ambiguous") || !strcmp(mode, "stock") ? 0xd0582801 : 0x800ea909;
     p32(d + 12, word);
+    /* Stock AP (0x25cd0, 0xe71e). A single peer in slot 3 with no failure
+       timer and its power-save permit clear. */
+    if (sel == 9 && !strcmp(mode, "stall")) {
+        while (worker->now < worker->hold_until)
+            usleep(500);
+        p16(d + 14, 100);
+        d[22] = 1;
+    } else if (sel == 10 && !strcmp(mode, "stall")) {
+        p32(d + 12, 0);
+        p32(d + 32, 8);
+        worker->ptx_reads++;
+    }
     if (!strcmp(mode, "short"))
         return 40;
     return len;
@@ -402,25 +416,35 @@ static void run_for(long long ms)
     }
 }
 static void session(const char *m);
+/* Keep both test clocks fixed until the real worker answers outstanding
+   requests, including the autonomous gate when it is due. */
+static void wait_for_worker(int fast)
+{
+    for (int i = 0; worker->reply_seq != sent_seq || (fast && worker->last_gate != now_ms); i++) {
+        if (i == 2000) {
+            fprintf(stderr, "worker did not finish tick %lld: seq=%u/%u gate=%lld fast=%d\n",
+                    now_ms, worker->reply_seq, sent_seq, worker->last_gate, fast);
+            exit(1);
+        }
+        usleep(500);
+    }
+}
+
+static void tick_and_wait(int fast)
+{
+    int64_t until = now_ms + 1000;
+    worker->now = now_ms;
+    fwr_begin_pass(0);
+    fwr_tick(now_ms, &until);
+    wait_for_worker(fast);
+}
+
 /* Advance the real worker one minute at its normal 500 ms gate cadence. */
 static void worker_minute(int fast)
 {
     for (int k = 0; k < 6; k++) {
         for (int tick = 0; tick < 20; tick++) {
-            int64_t until = now_ms + 1000;
-            worker->now = now_ms;
-            fwr_begin_pass(0);
-            fwr_tick(now_ms, &until);
-            /* A half-second step is instantaneous here. Give queued requests and the due
-               FAST gate time to finish before advancing the worker's clock again. */
-            for (int i = 0; worker->reply_seq != sent_seq || (fast && worker->last_gate != now_ms); i++) {
-                if (i == 2000) {
-                    fprintf(stderr, "worker did not finish tick %lld: seq=%u/%u gate=%lld fast=%d\n",
-                            now_ms, worker->reply_seq, sent_seq, worker->last_gate, fast);
-                    exit(1);
-                }
-                usleep(500);
-            }
+            tick_and_wait(fast);
             now_ms += 500;
         }
         fwr_begin_pass(0);
@@ -832,7 +856,7 @@ int main(int argc, char **argv)
     static const uint8_t want[48] = {0x30, 0, 0, 0, 0x29, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x2d, 0, 0, 0, 8, 0, 1, 0,
                                      2, 0, 0, 0, 0x14, 0, 0x45, 0x80, 8, 0, 1, 0, 2, 0, 0, 0, 8, 0, 4, 0, 0xf0, 0, 0, 0};
     CHECK("request: 48 bytes, command 45, WIPHY, nested TESTDATA (interrogate, selector 0xf0)", n == 48 && !memcmp(buf, want, 48));
-    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, 10) == 0);
+    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, FWR_FIELDS) == 0);
     uint8_t q[48], a[700];
     fwr_request(q, sizeof q, FAMILY, 9, 0, FWR_GATE); /* phy0 */
     mode = "ok", value = 0x1800;
@@ -904,6 +928,32 @@ int main(int argc, char **argv)
     CHECK("hold: two suspended slots are ambiguous", fwr_reply(a, m, FAMILY, 9, 9, &v) == -ENODATA);
     p32(a + 36, 4);
     CHECK("hold: wrong width refused", fwr_reply(a, m, FAMILY, 9, 9, &v) == 1);
+
+    /* Command 10 on stock 7.3.10.0.142. At 0xddf0 the power-save path checks the
+       slot registered at +20, then clears its bit in the first word on PM entry.
+       A poll can set eligibility for one frame. Slot 10 is outside the peer set. */
+    CHECK("request: fixed PS selector", fwr_request(q, sizeof q, FAMILY, 9, 0, 10) == 48 && g32(q + 44) == 0xfa);
+    m = answer(q, 48, a);
+    for (unsigned i = 1; i <= 8; i++) {
+        p32(ap + 20, 1u << i);
+        p32(ap, 0);
+        CHECK("PS: one registered peer, ineligible", !fwr_reply(a, m, FAMILY, 9, 10, &v) && v == i * 2);
+        p32(ap, (1u << i) | 0x400);
+        CHECK("PS: one eligible peer", !fwr_reply(a, m, FAMILY, 9, 10, &v) && v == i * 2 + 1);
+    }
+    p32(ap, 2);
+    CHECK("PS: wrong peer is ambiguous", fwr_reply(a, m, FAMILY, 9, 10, &v) == -ENODATA);
+    p32(ap + 20, 6);
+    CHECK("PS: two peers are ambiguous", fwr_reply(a, m, FAMILY, 9, 10, &v) == -ENODATA);
+    p32(ap, 0);
+    p32(ap + 20, 0);
+    CHECK("PS: removal is not a blocked peer", fwr_reply(a, m, FAMILY, 9, 10, &v) == -ENODATA);
+    p32(ap + 20, 8);
+    p32(a + 36, 4);
+    CHECK("PS: no registration word", fwr_reply(a, m, FAMILY, 9, 10, &v) == 1);
+    p32(a + 36, 24);
+    p32(a + 32, 0x20009104);
+    CHECK("PS: wrong address refused", fwr_reply(a, m, FAMILY, 9, 10, &v) == 1);
 
     /* ---- the node record, the kernel line */
     struct fwr_diag d;
@@ -1075,6 +1125,60 @@ int main(int argc, char **argv)
     CHECK("txq at the session end: its minutes, the node read (witness 0x103), only the statuses that occurred",
           r && !strcmp(r, "txq min=1 n=10 res_ms=30/70 old_ms=40 st=0:10 ps=1/0/100"));
     if (r) printf("     %s\n", r);
+    {
+        node(0x10f, 5, 10);
+        session("stall");
+        run_for(1000);
+        long long detect = now_ms, at = detect - 800;
+        char out[40] = "";
+        fwr_stall_probe(1);
+        tick_and_wait(0);
+        now_ms += 100;
+        tick_and_wait(0);
+        fwr_collect(now_ms);
+        fwr_stall_hold(out, sizeof out, at, detect, now_ms);
+        CHECK("a backdated recovery at PS completion keeps only the earlier hold", !strcmp(out, " hold=800/800/100/0"));
+        fwr_stall_hold(out, sizeof out, at, detect, now_ms + 1);
+        CHECK("both reads fit before recovery a millisecond later", !strcmp(out, " hold=800/800/100/0 ptx=900/900/3/0"));
+        /* CMU 20261214 6Rqf, daemon.log:445, stall at 783166, dr=930, fx=-.
+           Leave the first byte for "-" as resources.c does. */
+        fwr_stall_hold(out, sizeof out - 1, detect - 930, detect, now_ms + 1);
+        CHECK("a 930 ms detection and 1030 ms follow-up both fit beside fx=-",
+              !strcmp(out, " hold=930/930/100/0 ptx=1030/1030/3/0"));
+        fwr_stall_hold(out, sizeof out - 7, at, detect, now_ms + 1);
+        CHECK("an overlong PS suffix never displaces a hold or leaves a partial field", !strcmp(out, " hold=800/800/100/0"));
+        now_ms += 100;
+        detect = now_ms;
+        fwr_stall_probe(1);
+        tick_and_wait(0);
+        now_ms += 151;
+        tick_and_wait(0);
+        fwr_collect(now_ms);
+        fwr_stall_hold(out, sizeof out, detect - 800, detect, now_ms + 1);
+        CHECK("a pass over 150 ms later cannot request or reuse a PS sample",
+              worker->ptx_reads == 1 && !strcmp(out, " hold=800/800/100/0"));
+
+        /* A coordinator wake while the first read is pending. The next
+           pass starts before its answer, then reaches fwr_tick after it. */
+        detect = now_ms += 100;
+        worker->hold_until = detect + 6;
+        fwr_stall_probe(1);
+        for (int t = 0; t <= 1; t++) {
+            worker->now = now_ms = detect + t;
+            fwr_begin_pass(0);
+            fwr_tick(now_ms, NULL);
+        }
+        worker->now = now_ms = detect + 6;
+        wait_for_worker(0);
+        fwr_begin_pass(0);
+        fwr_tick(detect + 5, NULL);
+        wait_for_worker(0);
+        fwr_collect(now_ms);
+        fwr_stall_hold(out, sizeof out, detect - 800, detect, now_ms + 1);
+        CHECK("an early wake preserves one PS opportunity bracketed after the hold reply",
+              worker->ptx_reads == 2 && !strcmp(out, " hold=800/806/100/0 ptx=806/806/3/0"));
+        fwr_session_end();
+    }
     node(0x203, 5, 10); /* the tim image cached: the copy admits it */
     session("ok");
     run_for(5000);

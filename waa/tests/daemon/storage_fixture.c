@@ -241,6 +241,16 @@ static ssize_t nl80211(const unsigned char *q, size_t n)
             out[40 + 10] = 1;
             out[40 + 16 + 3] = *worker_time < 1000020000;
             nl_p32(out + 40 + 28 + 3 * 4, 1);
+        } else if (sel == 10) {
+            /* AP 7.3.10.0.142, 0xe71e / 0xddf0. One registered peer, slot 3.
+               PS-Poll can allow one frame while the cached PS bit stays set. */
+            if (!getenv("FIXTURE_PERMIT"))
+                abort();
+            ++worker_time[2];
+            nl_p32(out + 32, 0x20007b28);
+            nl_p32(out + 36, 24);
+            nl_p32(out + 40, getenv("FIXTURE_ALLOW") ? 8 : 0);
+            nl_p32(out + 60, getenv("FIXTURE_TWO_PEERS") ? 10 : 8);
         }
     } else
         return (ssize_t)n; /* no answer */
@@ -710,6 +720,8 @@ static void tcp_scenario(int64_t t, int stopped)
     if (getenv("FIXTURE_HOLD") && atoi(getenv("FIXTURE_HOLD"))) {
         if (lost) alloc = 4;
         if (quiet) alloc = 0;
+        if (held && getenv("FIXTURE_NO_BACKLOG")) hq = 0;
+
         if (held && t > 11000 && getenv("FIXTURE_END_AT_READ"))
             fx.dr = fx.ar = t == 11100 ? 100 : 0; /* next poll backdates recovery to the read */
     }
@@ -1059,7 +1071,7 @@ int main(int argc, char **argv)
         return 2;
     if (getenv("FIXTURE_NL80211")) {
         fixture_pid = getpid();
-        worker_time = mmap(NULL, 2 * sizeof *worker_time, PROT_READ | PROT_WRITE,
+        worker_time = mmap(NULL, 3 * sizeof *worker_time, PROT_READ | PROT_WRITE,
                            MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (worker_time == MAP_FAILED)
             return 2;
@@ -1493,6 +1505,10 @@ int main(int argc, char **argv)
         tcp_run(start, 69900, stopped);
         if (getenv("FIXTURE_HOLD") && worker_time[1] != atoi(getenv("FIXTURE_HOLD"))) {
             fprintf(stderr, "expected %s hold reads, got %lld\n", getenv("FIXTURE_HOLD"), (long long)worker_time[1]);
+            return 2;
+        }
+        if (getenv("FIXTURE_PERMIT") && worker_time[2] != atoi(getenv("FIXTURE_PERMIT"))) {
+            fprintf(stderr, "expected %s PS reads, got %lld\n", getenv("FIXTURE_PERMIT"), (long long)worker_time[2]);
             return 2;
         }
         if (getenv("FIXTURE_BOUNDARY_JOIN") || getenv("FIXTURE_TAIL_PIC")) car_video_state(1, 0);

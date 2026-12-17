@@ -15,8 +15,8 @@
      The car's gate reads were 5.960 ms at 81.8 s and 6.364 ms at 189.9 s
      (the latter while both cores were saturated by the CMU TUNE profiler snapshot): under the old 5 ms
      limit those two breaches ended the reads and every later stall row had gate=-. Reads only while the
-     latest node record says the driver has the pinned stock image cached (witness 0x103): no firmware,
-     another role or image, no read.
+     latest node record identifies an admitted cached image (witness bits 0x100 or 0x200).
+     During a stall the AP failure timer and power-save checks share the same cost limits.
    - The node (every 10 s with driver_state): host residence of frames, the oldest outstanding frame's
      age, completions by outcome, the power-save bitmap with its status serial.
    - What the phone negotiated (one kernel line per successful add-peer), once per association.
@@ -43,8 +43,8 @@
 #include <unistd.h>
 
 const uint32_t fwr_addr[FWR_FIELDS] = {0x2000991c, 0x80305560, 0x200079a0, 0x20009d14, 0x20007f4c, 0x20007980, 0x20009904,
-                                      0x0000de5c, 0x00019318, 0x20009104};
-const unsigned fwr_width[FWR_FIELDS] = {4, 4, 4, 4, 1, 4, 4, 4, 4, 64};
+                                      0x0000de5c, 0x00019318, 0x20009104, 0x20007b28};
+const unsigned fwr_width[FWR_FIELDS] = {4, 4, 4, 4, 1, 4, 4, 4, 4, 64, 24};
 
 static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint32_t g32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -281,6 +281,17 @@ int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, uns
         *value = (g16(p + 2) << 8) | slot;
         return 0;
     }
+    if (field == FWR_PS_TX) {
+        /* 7.3.10.0.142 AP: 0xe71e registers a station, 0xddf0 checks the
+           registration before changing eligibility. PS-Poll can allow one
+           frame even when the power-save bit stays set. Only slots 1..8. */
+        const uint8_t *p = d + 12;
+        unsigned eligible = g32(p) & 0x1fe, peers = g32(p + 20) & 0x1fe;
+        if (!peers || (peers & (peers - 1)) || (eligible & ~peers))
+            return -ENODATA;
+        *value = 2u * __builtin_ctz(peers) + (eligible != 0);
+        return 0;
+    }
     *value = fwr_width[field] == 1 ? d[12] : g32(d + 12);
     return 0;
 }
@@ -438,8 +449,8 @@ static struct {
     char *file_buf;
     size_t file_cap;
     long long sent_at, next_streak;
-    int hold_due;
-    long long hold_from;
+    enum { PROBE_NONE, PROBE_HOLD, PROBE_QUEUED, PROBE_PS } probe;
+    long long hold_from, ptx_from;
     uint32_t state_seq;
     int state_n;
     char state[FWR_FILE_MAX];
@@ -631,7 +642,7 @@ static void worker(int fd, uint32_t phy, int netlink)
                 }
             long long dt = mono_us() - t0;
             r.us = dt > 0 ? (uint32_t)dt : 0;
-            if (q.field == FWR_HOLD)
+            if (q.field == FWR_HOLD || q.field == FWR_PS_TX)
                 r.at = wpp_now_ms(); /* bracket the read through completion, before the loop collects it */
         }
         memcpy(out, &r, sizeof r);
@@ -799,9 +810,11 @@ static void answer(long long now, const struct rep *r)
     unsigned f = r->field < FWR_FIELDS ? r->field : FWR_GATE;
     fr.field_ok[f] = !r->rc;
     fr.field_v[f] = r->value;
-    fr.field_at[f] = f == FWR_HOLD ? r->at : now;
+    fr.field_at[f] = (f == FWR_HOLD || f == FWR_PS_TX) ? r->at : now;
     if (f == FWR_HOLD)
         fr.hold_from = r->rc ? 0 : fr.sent_at;
+    if (f == FWR_PS_TX)
+        fr.ptx_from = r->rc ? 0 : fr.sent_at;
     if (f == FWR_GATE) {
         fwr_gate_sample(&fr.gate, now, !r->rc, r->value);
         ring_put(now, r->rc ? '-' : '0' + (char)(r->value >> 11 & 3));
@@ -942,28 +955,47 @@ void fwr_collect(int64_t now)
     }
 }
 
-void fwr_stall_probe(void)
+void fwr_stall_probe(int queued)
 {
-    fr.hold_due = 1;
+    fr.probe = queued ? PROBE_QUEUED : PROBE_HOLD;
 }
 
 void fwr_stall_hold(char *out, size_t cap, long long at, long long detect, long long end)
 {
+    fr.probe = PROBE_NONE;
     long long to = fr.field_at[FWR_HOLD];
     uint32_t v = fr.field_v[FWR_HOLD];
     if (cap && fr.hold_from && fr.hold_from >= detect && fr.hold_from <= to && to < end) {
         int n = snprintf(out, cap, " hold=%lld/%lld/%u/%u", fr.hold_from - at, to - at, v >> 8, v & 255);
-        if (n < 0 || (size_t)n >= cap)
+        if (n < 0 || (size_t)n >= cap) {
             *out = 0;
+            return;
+        }
+        long long done = fr.field_at[FWR_PS_TX];
+        if (fr.ptx_from >= to && fr.ptx_from <= done && done < end) {
+            v = fr.field_v[FWR_PS_TX];
+            int k = snprintf(out + n, cap - n, " ptx=%lld/%lld/%u/%u", fr.ptx_from - at, done - at, v >> 1, v & 1);
+            if (k < 0 || (size_t)k >= cap - n)
+                out[n] = 0;
+        }
     }
 }
 
 void fwr_tick(int64_t now, int64_t *until)
 {
     (void)until;
-    int hold = fr.hold_due;
-    fr.hold_due = 0; /* busy, disabled or older driver: skip, never retry in a later pass */
+    /* One 100 ms stall poll plus the file-read budget. */
+    enum { PROBE_WINDOW_MS = 100 + FWR_WAIT_MS };
+    int probe = fr.probe;
+    fr.probe = PROBE_NONE;
     fwr_collect(now);
+    if (probe == PROBE_PS) {
+        /* An unrelated wake can precede the hold reply. Keep just this
+           opportunity and start its bracket after collecting the reply. */
+        now = wpp_now_ms();
+        if (fr.out && fr.out_field == FWR_HOLD && now - fr.sent_at <= PROBE_WINDOW_MS)
+            fr.probe = PROBE_PS;
+    }
     if (fr.want) {
         worker_start();
         if (fr.on && fr.fd >= 0)
@@ -999,8 +1031,14 @@ void fwr_tick(int64_t now, int64_t *until)
             f = i;
     if (f < FWR_FIELDS)
         fr.queue &= ~(1u << f);
-    else if (hold && gates && (fr.last.feat & 4) && !image_mismatch)
+    else if ((probe == PROBE_HOLD || probe == PROBE_QUEUED) && gates && (fr.last.feat & 4) && !image_mismatch) {
         f = FWR_HOLD;
+        fr.hold_from = fr.ptx_from = 0;
+        if (probe == PROBE_QUEUED && (fr.last.feat & 8))
+            fr.probe = PROBE_PS;
+    } else if (probe == PROBE_PS && gates && (fr.last.feat & 8) && !image_mismatch &&
+               fr.hold_from && !(fr.field_v[FWR_HOLD] & 255) && now - fr.hold_from <= PROBE_WINDOW_MS)
+        f = FWR_PS_TX;
     else if (fr.cost.mode == FWR_FAST && now >= fr.next_streak) {
         f = FWR_STREAK;
         fr.next_streak = now + 10000;

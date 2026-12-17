@@ -24,7 +24,7 @@ wl12xx-diag.ours and (for the tests, never shipped) wl12xx-diag.ko next to them.
 import hashlib, os, struct, sys
 
 STOCK_MD5 = '9fa74b60bff1dc197cfa41c61da10bee'   # NA 74.00.324A wl12xx.ko (246528 bytes)
-RESULT_MD5 = '4a363cf8e5a4e6fff5052ce4060352c8'   # the copy (pinned toolchain's assembler)
+RESULT_MD5 = '44721e1d457b5cb6bb249fca527c189c'   # the copy (pinned toolchain's assembler)
 TAIL = 3392                                        # bytes of driver-private memory our code uses
 # (stock .text offset, the stock instruction there, our entry); each entry returns after it
 HOOKS = [(0xa498, 0xe1a00004, 'peer_success'), (0xd65c, 0xe7845103, 'submit'), (0xcb9c, 0xe2858018, 'fold'),

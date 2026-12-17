@@ -1774,6 +1774,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(len(paths), 4, "each long event needs a joined path")
         held, lost, timer, capped = paths
         self.assertFalse(any('runs' in path for path in paths), 'a WSH1-only node has no run counts')
+        self.assertFalse(any("tx_pool" in p for p in paths), "no frame counts in these driver reads")
         self.assertEqual((held["pm"], held["old"], held["good"]), ("1/5/800", "790", "1790"))
         self.assertEqual((lost["worst"], lost["good"]), ("3/7", "3000"))
         self.assertNotIn("wlim", lost, "the 12-retry failure just before onset belongs to another interval")
@@ -1788,6 +1789,17 @@ class Storage(unittest.TestCase):
         for path in (held, capped):
             self.assertNotIn("tcp_tx", path)
         self.assertEqual([r["pic"] for r in paths], ["1840", "3150", "2150", "-1"])
+
+    def test_stall_path_keeps_the_first_complete_queued_driver_sample(self):
+        _, _, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_STALL_PATH": "1", "FIXTURE_TX_POOL": "1"})
+        paths = [dict(x.split("=", 1) for x in r.split()[1:]) for r in rows if r.startswith("stall_path ")]
+        held, lost, timer, capped = paths
+        self.assertTrue(any(r.startswith(f"stall at={lost['at']} ") and " fw=9/9/12 " in r for r in rows))
+        self.assertEqual(held.get("tx_pool"), "800/9/9/9/0/28/1")
+        self.assertEqual(lost.get("tx_pool"), "1100/9/9/9/2/28/1")  # earlier incomplete sample
+        self.assertEqual(timer.get("tx_pool"), "1100/9/9/16/16/28/1")  # first read exceeds 16 IDs
+        self.assertNotIn("tx_pool", capped)  # no host backlog
 
     def test_same_tick_exhaustions_remain_countable_around_onset(self):
         (self.root / "sys/phy0").mkdir(parents=True)
@@ -2137,7 +2149,10 @@ class Storage(unittest.TestCase):
         _, rows = self.car_session(24)
         refused = [r.decode().strip() for r in rows if b" log_rate_limited " in r]
         self.assertEqual(refused, [], "the feature displaced ordinary writer rows")
-        self.assertTrue(any(b" runs=" in r for r in rows if b" stall_path " in r))
+        paths = [r for r in rows if b" stall_path " in r]
+        self.assertTrue(any(b" runs=" in r for r in paths))
+        for r in paths:
+            self.assertRegex(r, rb" tx_pool=\d+/9/21/9/2/28/0\n$")  # BT set, transmit busy clear
         self.assertTrue(any(b" run9=0/" in r for r in rows if b" txq " in r))
         start = int(rows[0].split()[0])
         saved_paths = omitted = 0
@@ -2994,8 +3009,11 @@ class Storage(unittest.TestCase):
         base = self.root / "car-proc"
         dbg = self.root / "debug"
         (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        # Same driver_state_read counters as storage_fixture.c:tcp_scenario.
+        pool = ("tx_blocks_available = 2\ntx_allocated_blocks = 28\ntx_frames_cnt = 9\n"
+                "tx_allocated_pkts[0] = 9\n") if self.env.get("FIXTURE_BUSY_STALLS") else ""
         (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
-            "tx_queue_count[0] = 21\ntx_queue_count[1] = 0\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
+            pool + "tx_queue_count[0] = 21\ntx_queue_count[1] = 0\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
         sta = dbg / "ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
         sta.mkdir(parents=True)
         (sta / "flags").write_text("AUTH\nASSOC\nAUTHORIZED\nWME\n")

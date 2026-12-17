@@ -941,12 +941,14 @@ static void debugfs_start(void)
 struct fw {
     int ps, bt, hps; /* hps: the host's ap_ps_map (-1 no such line) */
     unsigned txq, alloc;
+    unsigned frames, available, charged, busy; /* driver TX IDs, blocks and FW_TX_BUSY (flag 7) */
 };
 static int fw_read(struct fw *f, int periodic)
 {
     char path[PATH_MAX], text[4096];
     f->ps = f->bt = f->hps = -1;
     f->txq = f->alloc = 0;
+    f->frames = f->available = f->charged = f->busy = UINT_MAX;
     if (!*wl.debugfs)
         return 0;
     snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/driver_state", wl.debugfs, wl.phy);
@@ -964,8 +966,17 @@ static int fw_read(struct fw *f, int periodic)
             f->txq += (unsigned)strtoul(v + 3, NULL, 0);
         else if (!strncmp(l, "tx_allocated_pkts", 17))
             f->alloc += (unsigned)strtoul(v + 3, NULL, 0);
-        else if (!strncmp(l, "flags ", 6))
-            f->bt = (int)(strtoul(v + 3, NULL, 0) >> 11 & 1);
+        else if (!strncmp(l, "tx_frames_cnt ", 14))
+            f->frames = (unsigned)strtoul(v + 3, NULL, 0);
+        else if (!strncmp(l, "tx_blocks_available ", 20))
+            f->available = (unsigned)strtoul(v + 3, NULL, 0);
+        else if (!strncmp(l, "tx_allocated_blocks ", 20))
+            f->charged = (unsigned)strtoul(v + 3, NULL, 0);
+        else if (!strncmp(l, "flags ", 6)) {
+            unsigned long flags = strtoul(v + 3, NULL, 0);
+            f->bt = (int)(flags >> 11 & 1);
+            f->busy = (unsigned)(flags >> 7 & 1);
+        }
     }
     return 1;
 }
@@ -1488,6 +1499,7 @@ struct stall {
     const char *end;         /* data, cap, gone (the connection), session */
     unsigned bo, rtm, rtx, dr[2], ar[2], una[2], reads, bt;
     int fw[2], hq;           /* frames inside the firmware max/min, host queue max; -1 no read */
+    char pool[40];           /* first queued sample with ID and block counts */
     long long sr, sf, ina[2]; /* retries and failures in the stall, inactive_ms at start/end; -1 unread */
     char ps[STALL_FW_READS + 1];
     char psi[STALL_FW_READS + 1]; /* beside each read: wl12xx interrupted since the sample before (1/0/-) */
@@ -1730,6 +1742,15 @@ static void stall_fw(int64_t now)
         s->fw[1] = alloc;
     if (txq > s->hq)
         s->hq = txq;
+    /* The maxima above can come from different reads. Keep the first
+       backlog with both resources from that same driver_state read.
+       WL128x has 16 IDs and shares 147 blocks. With the five-digit
+       FW_MAX above and the bounds below the field takes at most 39 bytes. */
+    long long at = now - s->at;
+    if (!*s->pool && txq && at >= 0 && at <= 99999 && f.frames <= 16 &&
+        f.available <= 255 && f.charged <= 255 && f.busy <= 1)
+        snprintf(s->pool, sizeof s->pool, " tx_pool=%lld/%d/%d/%u/%u/%u/%u",
+                 at, alloc, txq, f.frames, f.available, f.charged, f.busy);
     s->bt += f.bt > 0;
 }
 
@@ -1780,9 +1801,10 @@ static int stall_path_row(const struct stall *s)
         bins[0].start >= s->at - 950 && bins[0].start <= s->at - 310)
         snprintf(runs, sizeof runs, " runs=%lld/%d/%d/%d/%d", bins[0].start - s->at,
                  bins[0].run >> 8, bins[0].run & 63, bins[1].run >> 8, bins[1].run & 63);
-    return note_stall_path("stall_path at=%lld ms=%lld end=%s sock=%lld/%u/%u/%u due=%lld%s%s%s%s%s pic=%lld%s%s",
+    return note_stall_path("stall_path at=%lld ms=%lld end=%s sock=%lld/%u/%u/%u due=%lld%s%s%s%s%s pic=%lld%s%s%s",
                            s->at, s->ms, s->end, s->socket_at - s->at, t->rto_us / 1000, t->backoff,
-                           t->unacked, s->due, radio, worst, path.limited ? " wlim=1" : "", good, ack, s->pic, tx, runs);
+                           t->unacked, s->due, radio, worst, path.limited ? " wlim=1" : "", good, ack, s->pic, tx, runs,
+                           s->pool);
 }
 
 static void stall_rows(void)

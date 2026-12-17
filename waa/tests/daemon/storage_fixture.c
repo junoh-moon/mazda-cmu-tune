@@ -753,7 +753,26 @@ static void tcp_scenario(int64_t t, int stopped)
     snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/driver_state", dbg);
     FILE *f = fopen(path, "w");
     if (f) {
-        fprintf(f, "tx_blocks_available = 100\ntx_allocated_blocks = 0\n");
+        /* wl12xx.ko driver_state_read 0x15e88..0x15fec. For the same nine
+           admissions, wl1271_tx_work_locked under emulation can run out of
+           blocks (28 or 30 free initially) or IDs (seven still occupied). */
+        if (getenv("FIXTURE_TX_POOL")) {
+            int timer = t >= 31000 && t < 32500;
+            int queued = held || lost || timer;
+            if (queued) {
+                alloc = 9;
+                hq = lost && t >= 22000 ? 12 : 9;
+                flags |= 0x80;
+            }
+            fprintf(f, "tx_blocks_available = %d\ntx_allocated_blocks = %d\n",
+                    held ? 0 : lost ? 2 : timer ? 16 : 44, queued ? 28 : 0);
+            if (!lost || t >= 21500) { /* first read lacks the ID count */
+                unsigned frames = timer ? 16u : alloc;
+                if (timer && t < 31500) frames = 17; /* invalid first sample */
+                fprintf(f, "tx_frames_cnt = %u\n", frames);
+            }
+        } else
+            fprintf(f, "tx_blocks_available = 100\ntx_allocated_blocks = 0\n");
         for (int i = 0; i < 4; i++)
             fprintf(f, "tx_allocated_pkts[%d] = %u\n", i, i == 1 ? alloc : 0);
         for (int i = 0; i < 4; i++)

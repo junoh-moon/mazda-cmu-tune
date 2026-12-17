@@ -413,7 +413,8 @@ struct rep {
 };
 enum { RING_N = 64, TXQ_MINUTES = 5, GATE_COST_MINUTES = 10 };
 enum { ID_ATTEMPTS = 3 };
-enum { HISTORY_BINS = 32, BIN_TICKS = 64, HISTORY_LEN = 136 + HISTORY_BINS * 48 };
+enum { HISTORY_BINS = 32, BIN_TICKS = 64, HISTORY_LEN = 136 + HISTORY_BINS * 48,
+       RUN_LEN = HISTORY_LEN + 4 + HISTORY_BINS * 2 };
 struct history_bin {
     uint32_t tag, good[2], result, serial, status_tick, ps, oldest, detail[4];
 };
@@ -421,6 +422,8 @@ struct history_read {
     long long at;
     uint32_t tick;
     struct history_bin bin[HISTORY_BINS];
+    int have_runs;
+    uint16_t run[HISTORY_BINS];
 };
 static struct {
     int on, fd, stuck, ready, want, gate_on, retry_on_health; /* want: a worker is due (it waits for the previous one to be reaped) */
@@ -456,6 +459,7 @@ static struct {
     /* Twelve normal reads cover the previous minute, its boundary and a long stall. */
     struct history_read history[12];
     unsigned history_next;
+    unsigned run_bins, run9;
     int node_missing;
     struct fwr_diag last;
     int have_last;
@@ -1009,10 +1013,11 @@ void fwr_diag_sample(long long now)
 {
     if (!fr.on)
         return;
-    uint8_t b[HISTORY_LEN + 1]; /* a longer record is not ours */
+    uint8_t b[RUN_LEN + 1];
     struct fwr_diag d;
     int n = fwr_read_file(fr.node, (char *)b, sizeof b);
-    int extended = n == HISTORY_LEN && !memcmp(b + FWR_DIAG_LEN, "WSH1", 4);
+    int runs = n == RUN_LEN && !memcmp(b + HISTORY_LEN, "WSR1", 4);
+    int extended = (n == HISTORY_LEN || runs) && !memcmp(b + FWR_DIAG_LEN, "WSH1", 4);
     if ((!extended && n != FWR_DIAG_LEN) || fwr_diag_parse(b, FWR_DIAG_LEN, &d)) {
         fr.bad++;
         image_admitted = fr.ready = 0;
@@ -1028,6 +1033,22 @@ void fwr_diag_sample(long long now)
         h->at = prev->at && mapped <= now + 10 && mapped >= now - 60000 ? mapped : now;
         h->tick = d.now;
         memcpy(h->bin, b + 136, sizeof h->bin); /* little-endian ARM */
+        h->have_runs = runs;
+        if (runs) {
+            memcpy(h->run, b + HISTORY_LEN + 4, sizeof h->run);
+            /* Count only tagged bins that closed since the preceding read.
+               The overlapping snapshots and jiffies wrap must not double-count. */
+            uint32_t delta = h->tick - prev->tick;
+            if (prev->at && prev->have_runs && (int32_t)delta > 0)
+                for (unsigned j = 0; j < HISTORY_BINS; j++) {
+                    uint32_t tag = h->bin[j].tag;
+                    uint32_t age = h->tick - ((tag - 1) << 6);
+                    if (!tag || (tag - 1) % HISTORY_BINS != j || age >= HISTORY_BINS * BIN_TICKS ||
+                        age < BIN_TICKS || age - BIN_TICKS >= delta) continue;
+                    fr.run_bins++;
+                    if ((h->run[j] >> 8) >= 9) fr.run9++;
+                }
+        }
         fr.history_next = (fr.history_next + 1) % count;
     }
     fr.reads++;
@@ -1088,13 +1109,16 @@ static void txq_row(void)
         if (!any)
             at += snprintf(row + at, sizeof row - (size_t)at, "-");
         if (fr.have_last && at < (int)sizeof row - 40)
-            snprintf(row + at, sizeof row - (size_t)at, " ps=%x/%u/%u", fr.last.ps, fr.last.serial - fr.serial0,
-                     ms_of(fr.last.now - fr.last.serial_at));
+            at += snprintf(row + at, sizeof row - (size_t)at, " ps=%x/%u/%u", fr.last.ps, fr.last.serial - fr.serial0,
+                           ms_of(fr.last.now - fr.last.serial_at));
+        if (fr.run_bins && at < (int)sizeof row - 32)
+            snprintf(row + at, sizeof row - (size_t)at, " run9=%u/%u", fr.run9, fr.run_bins);
         note("%s", row);
     } else if (fr.bad)
         note("txq reads=0/%u", fr.bad);
     fr.serial0 = fr.have_last ? fr.last.serial : fr.serial0;
     fr.nmeans = fr.n = fr.res_max = fr.old_max = fr.reads = fr.bad = fr.minutes = 0;
+    fr.run_bins = fr.run9 = 0;
     memset(fr.buckets, 0, sizeof fr.buckets);
 }
 
@@ -1258,6 +1282,7 @@ int fwr_air(long long from, long long to, struct fwr_air_bin *out, int max, cons
         uint32_t base = first + (i << 6), tag = (base >> 6) + 1;
         memset(o, 0, sizeof *o);
         o->state = 2;
+        o->run = -1;
         o->start = n->at - (long long)(int32_t)(n->tick - base) * 10;
         /* newest first: the fullest copy of the bin, but not from a read's oldest slot (the next older read
            holds it whole, as fwr_stall_path's 31 safe bins) */
@@ -1270,6 +1295,8 @@ int fwr_air(long long from, long long to, struct fwr_air_bin *out, int max, cons
             o->start = h->at - age * 10LL;
             o->covered = age >= BIN_TICKS - 1 ? BIN_TICKS * 10 : (int)(age + 1) * 10;
             o->state = b->tag == tag;
+            if (h->have_runs && age >= BIN_TICKS)
+                o->run = o->state ? h->run[(tag - 1) % HISTORY_BINS] : 0;
             if (o->state) {
                 memcpy(o->good, b->good, sizeof o->good);
                 memcpy(o->detail, b->detail, sizeof o->detail);

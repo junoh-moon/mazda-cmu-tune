@@ -124,10 +124,11 @@ def tx_run(e, ours):
     rd = u.reg_read
     complete_during_copy = False
     copy_pc = None
+    isolated_fold = False
 
     def hook(u, pc, size, _):
         nonlocal complete_during_copy, copy_pc
-        if copy_pc is not None and pc == wd.RETURNS['stock_fold_return']:
+        if (isolated_fold or copy_pc is not None) and pc == wd.RETURNS['stock_fold_return']:
             u.emu_stop()
             return
         if ours and LOC['fold'] <= pc < LOC['submit']:
@@ -158,7 +159,7 @@ def tx_run(e, ours):
             calls.append(n)
             a, c, o, b = (rd(x) for x in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3))
             size = get(u, rd(UC_ARM_REG_SP))
-            assert size in (132, 1672) and c >= size and get(u, o) == 0
+            assert size in (132, 1672, 1740) and c >= size and get(u, o) == 0
             if ok_read[0]:
                 u.mem_write(a, bytes(u.mem_read(b, size)))
                 put(u, o, size)
@@ -282,6 +283,63 @@ def tx_run(e, ours):
     out['ps_bin'] = bins[1][:8]
     out['exceptions'] = bins[0][8:]
     out['steps'] = steps[0]
+
+    # As in the stock completion loop above, feed real result records to
+    # fold. Boot 68cd2c30, stall 140545, -28 ms shows one status 3/10 tick.
+    # One vs nine records at that tick are synthetic alternatives.
+    def complete(tick, count, status=3, attempts=10, ident=1):
+        put(u, entries['jiffies'], tick)
+        for _ in range(count):
+            u.mem_write(R + 512, struct.pack('<BBHIIBBBB', ident, status, 27, 53, 0, 0, attempts, 1, 0))
+            reg(UC_ARM_REG_R4, W)
+            reg(UC_ARM_REG_R5, SK + ident * 0x200)
+            call(LOC['fold'], 0, 0, 0, R + 504, end=wd.RETURNS['stock_fold_return'])
+
+    isolated_fold = True  # stop even when the loader cached the entire stock completion block
+    complete(128, 5)
+    reg(UC_ARM_REG_R4, W); reg(UC_ARM_REG_R7, vif)
+    put(u, W + 0xc68, 8)
+    call(0x3aac, end=0x3ab0)
+    complete(128, 4)   # the same run across a status snapshot
+    for t in (145, 146, 147, 148):
+        complete(t, 4)
+    complete(150, 9)   # the later tick wins a tie, even with a full detail list
+    complete(192, 6)
+    complete(192, 1, 0, 0)
+    complete(192, 4)
+    complete(193, 8)
+    complete(193, 3, ident=2)   # NO_ACK, never a peer result
+    complete(193, 1, 3, 7)
+    complete(193, 1)
+    complete(255, 6)
+    complete(256, 7)
+    complete(256, 1, 4, 0)
+    complete(256, 3)
+    complete(320, 1)
+    put(u, POS, 0)
+    ok_read[0] = False
+    assert read(1672) == 0xfffffff2
+    complete(320, 8)   # an old-reader fault must not change the pending run
+    ok_read[0] = True
+    out['run_len'] = read(1740)
+    out['run_raw'] = bytes(u.mem_read(USER + 1672, 68))
+    out['run_ps'] = get(u, USER + 136 + 2 * 48 + 24)
+    put(u, POS, 0)
+    out['next_len'] = read(1740)
+    out['later'] = struct.unpack('<32H', u.mem_read(USER + 1676, 64))
+    out['before_short'] = bytes(u.mem_read(USER + 132, 1540))
+    put(u, POS, 0)
+    out['old_len'] = read(1739)
+    out['old_ps'] = get(u, USER + 136 + 2 * 48 + 24)
+    out['short_history'] = bytes(u.mem_read(USER + 132, 1540))
+    complete(393, 256)   # synthetic counter saturation, not a claimed traffic rate
+    put(u, POS, 0)
+    read(1740)
+    out['saturated'] = struct.unpack('<32H', u.mem_read(USER + 1676, 64))[6]
+    complete(320 + 2048, 1)
+    put(u, POS, 0)
+    read(1740)
+    out['reused'] = struct.unpack('<32H', u.mem_read(USER + 1676, 64))[5]
     return observed, out
 
 
@@ -296,6 +354,17 @@ check('node: copy to userspace runs outside the mutex, with a second lock only a
       (r['fault_calls'], r['read_calls']))
 check('node: extended read includes the 20-second stall history',
       r['history_len'] == 1672 and r['history'][:4] == b'WSH1', r['history_len'])
+check('node: WSR1 peak run of consecutive same-tick 3/10 peer results and its tick',
+      r['run_len'] == r['next_len'] == 1740 and r['run_raw'][:4] == b'WSR1' and
+      struct.unpack('<32H', r['run_raw'][4:])[:6] == (0, 0, 9*256+22, 8*256+1, 7*256, 256) and
+      r['later'][5] == 9*256 and r['reused'] == 256 and r['saturated'] == 255*256+9,
+      (r['run_len'], r['run_raw'].hex(), r['saturated']))
+check('node: PS and short legacy reads are unchanged by run counts',
+      r['old_len'] == 1672 and r['old_ps'] == r['run_ps'] == 1 and r['short_history'] == r['before_short'])
+legacy_bin = struct.unpack_from('<12I', r['short_history'], 4 + 2*48)
+check('node: 3/10 returns keep the WSH1 maximum, peer status and first four detail ticks',
+      legacy_bin == (3, 0, 0, 0x030a0316, 4, 128, 1, 144, 0x030a0300, 0x030a0311, 0x030a0312, 0x030a0313),
+      legacy_bin)
 check('history: exact good ticks, exhausted retries, peer PS and oldest outstanding across wrap',
       r['fold_bin'] == (1, 1 << 12, 0, (3 << 24) | (11 << 16) | (3 << 8) | 12)
       and r['ps_bin'] == (2, 0, 0, 0, 3, 118, 1, 134), (r['fold_bin'], r['ps_bin']))

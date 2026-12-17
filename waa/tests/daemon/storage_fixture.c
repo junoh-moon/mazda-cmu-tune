@@ -592,14 +592,16 @@ static void car_wlan_counter(const char *name, long long value)
    Like the CMU's CONFIG_HZ=100, the timestamps wrap independently of the daemon clock. */
 static void path_history(const char *dbg, unsigned t)
 {
-    uint32_t w[418] = {0};
+    int with_runs = getenv("FIXTURE_PEER_RUNS") != NULL;
+    uint32_t w[435] = {0};
     memcpy(w, "WTR2", 4);
     memcpy(w + 33, "WSH1", 4);
+    if (with_runs) memcpy(w + 418, "WSR1", 4);
     const uint32_t origin = 0xfffffc00u;
     w[2] = origin + t / 10;
     if (getenv("FIXTURE_LEGACY_DIAG")) w[3] = 3;
-    const unsigned events[][6] = {
-        /* ms, status serial, peer PS, oldest ticks, completion (1 good, 3 excessive), failed ACKs */
+    const unsigned events[][7] = {
+        /* ms, status serial, peer PS, oldest ticks, completion (1 good, 3 excessive), failed ACKs, WSR1 peak */
         {11000, 5, 1, 79, 0}, {11990, 0, 0, 0, 1},
         /* Same 640 ms bin straddles onset. The stronger failure is outside. */
         {20380, 0, 0, 0, 3, 12}, {20450, 0, 0, 0, 3, 7}, {21000, 9, 0, 58, 0}, {23400, 0, 0, 0, 1},
@@ -607,10 +609,14 @@ static void path_history(const char *dbg, unsigned t)
         /* A crowded boundary: only four detail ticks fit. The larger maximum
            follows the cap, so the recorded in-stall retry count is a lower bound. */
         {55900, 0, 0, 0, 1, 1}, {55910, 0, 0, 0, 1, 2}, {55920, 0, 0, 0, 1, 3},
-        {55930, 0, 0, 0, 1, 4}, {55940, 0, 0, 0, 1, 6}, {56010, 0, 0, 0, 3, 12}
+        {55930, 0, 0, 0, 1, 4}, {55940, 0, 0, 0, 1, 6}, {56010, 0, 0, 0, 3, 12},
+        /* Synthetic WSR1 runs as in wl12xx_diag_test.py. The first bin
+           closes at the tick rollover between the 10 and 20 s reads. */
+        {9700, 0, 0, 0, 3, 10, 1}, {20370, 0, 0, 0, 3, 10, 9},
+        {25900, 0, 0, 0, 3, 10, 9}, {30730, 0, 0, 0, 3, 10, 3}
     };
-    unsigned replay[42][6] = {{0}};
-    const unsigned (*use)[6] = events;
+    unsigned replay[42][7] = {{0}};
+    const unsigned (*use)[7] = events;
     unsigned count = getenv("FIXTURE_EMPTY_HISTORY") ? 0 : sizeof events / sizeof *events;
     if (getenv("FIXTURE_BUSY_STALLS")) {
         use = replay;
@@ -619,7 +625,7 @@ static void path_history(const char *dbg, unsigned t)
         for (unsigned minute = m ? m - 1 : m; minute <= m; minute++) {
             for (unsigned i = 0; i < 7; i++) {
                 unsigned onset = minute * 60000 + (i + 1) * 4000;
-                const unsigned samples[3][6] = {
+                const unsigned samples[3][7] = {
                     {onset - 10, 5000 + minute * 7 + i, 1, 30, 0, 0},
                     {onset + 200, 0, 0, 0, 3, 7},
                     {onset + 700, 0, 0, 0, 1, 0}
@@ -631,10 +637,14 @@ static void path_history(const char *dbg, unsigned t)
     }
     for (unsigned i = 0; i < count; i++) {
         const unsigned *e = use[i];
-        if (t < e[0] || t - e[0] >= 19840) continue;
+        if ((!with_runs && e[6]) || t < e[0] || t - e[0] >= 19840) continue;
         uint32_t tick = origin + e[0] / 10;
         uint32_t *b = w + 34 + 12 * ((tick >> 6) % 32);
         b[0] = (tick >> 6) + 1;
+        if (e[6]) {
+            uint16_t peak = (e[6] << 8) | (tick & 63);
+            memcpy((char *)(w + 419) + 2 * ((tick >> 6) % 32), &peak, sizeof peak);
+        }
         if (e[1]) {
             b[4] = e[1]; b[5] = tick; b[6] = e[2]; b[7] = e[3];
         }
@@ -653,7 +663,8 @@ static void path_history(const char *dbg, unsigned t)
     char path[600];
     snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/txdiag_v2", dbg);
     FILE *f = fopen(path, "wb");
-    if (!f || fwrite(w, getenv("FIXTURE_LEGACY_DIAG") ? 132 : sizeof w, 1, f) != 1 || fclose(f)) abort();
+    size_t size = getenv("FIXTURE_LEGACY_DIAG") ? 132 : with_runs ? sizeof w : 1672;
+    if (!f || fwrite(w, size, 1, f) != 1 || fclose(f)) abort();
 }
 
 /* The tcpstall mode's radio at moment t (ms since the session's start): a HELD stall 10.2-12.0 s (the

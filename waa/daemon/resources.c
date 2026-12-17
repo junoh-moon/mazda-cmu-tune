@@ -1770,9 +1770,19 @@ static int stall_path_row(const struct stall *s)
     if (s->rtm)
         snprintf(tx, sizeof tx, " tcp_tx=%u/%u/%u/%u/%u/%u/%u/%u/%u", s->initial_wqueue, t->wqueue,
                  t->retransmits, t->cwnd, t->sacked, t->lost, t->retrans, t->last_data_sent, t->last_ack_recv);
-    return note_stall_path("stall_path at=%lld ms=%lld end=%s sock=%lld/%u/%u/%u due=%lld%s%s%s%s%s pic=%lld%s",
+    /* Two closed bins straddling onset. Preserve a burst just BEFORE
+       the queue stops progressing, without crediting it to worst=. */
+    char runs[56] = "";
+    struct fwr_air_bin bins[2];
+    const char *why;
+    if (fwr_air(s->at - 320, s->at + 320, bins, 2, &why) == 2 &&
+        bins[0].run >= 0 && bins[1].run >= 0 && bins[1].start == bins[0].start + 640 &&
+        bins[0].start >= s->at - 950 && bins[0].start <= s->at - 310)
+        snprintf(runs, sizeof runs, " runs=%lld/%d/%d/%d/%d", bins[0].start - s->at,
+                 bins[0].run >> 8, bins[0].run & 63, bins[1].run >> 8, bins[1].run & 63);
+    return note_stall_path("stall_path at=%lld ms=%lld end=%s sock=%lld/%u/%u/%u due=%lld%s%s%s%s%s pic=%lld%s%s",
                            s->at, s->ms, s->end, s->socket_at - s->at, t->rto_us / 1000, t->backoff,
-                           t->unacked, s->due, radio, worst, path.limited ? " wlim=1" : "", good, ack, s->pic, tx);
+                           t->unacked, s->due, radio, worst, path.limited ? " wlim=1" : "", good, ack, s->pic, tx, runs);
 }
 
 static void stall_rows(void)

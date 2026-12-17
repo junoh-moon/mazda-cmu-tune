@@ -1773,6 +1773,7 @@ class Storage(unittest.TestCase):
         paths = [dict(x.split("=", 1) for x in r.split()[1:]) for r in rows if r.startswith("stall_path ")]
         self.assertEqual(len(paths), 4, "each long event needs a joined path")
         held, lost, timer, capped = paths
+        self.assertFalse(any('runs' in path for path in paths), 'a WSH1-only node has no run counts')
         self.assertEqual((held["pm"], held["old"], held["good"]), ("1/5/800", "790", "1790"))
         self.assertEqual((lost["worst"], lost["good"]), ("3/7", "3000"))
         self.assertNotIn("wlim", lost, "the 12-retry failure just before onset belongs to another interval")
@@ -1787,6 +1788,23 @@ class Storage(unittest.TestCase):
         for path in (held, capped):
             self.assertNotIn("tcp_tx", path)
         self.assertEqual([r["pic"] for r in paths], ["1840", "3150", "2150", "-1"])
+
+    def test_same_tick_exhaustions_remain_countable_around_onset(self):
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        _, _, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_STALL_PATH": "1", "FIXTURE_PEER_RUNS": "1", "WAA_IEEE80211_SYS": str(self.root / "sys")})
+        paths = [dict(x.split("=", 1) for x in r.split()[1:]) for r in rows if r.startswith("stall_path ")]
+        held, lost, timer, _ = paths
+        # Two consecutive 640 ms bins. A run 30 ms before onset survives a
+        # higher-retry single failure, and stays out of the in-stall worst.
+        self.assertEqual(lost.get("runs"), "-560/9/53/0/0")
+        self.assertEqual(timer.get("runs"), "-320/0/0/3/1")
+        self.assertEqual(held.get("runs"), "-600/1/10/0/0")
+        self.assertEqual((held["pm"], held["old"], lost["worst"], lost["good"]),
+                         ("1/5/800", "790", "3/7", "3000"))
+        txq = next(r for r in rows if r.startswith("txq "))
+        self.assertIn(" run9=2/9", txq, "one qualifying bin outside the stalls, no overlap double-count")
 
     def test_recovery_at_minute_flush_keeps_later_ack_and_picture(self):
         _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_BOUNDARY_JOIN": "1"})
@@ -2114,11 +2132,13 @@ class Storage(unittest.TestCase):
     def test_busy_stall_paths_preserve_every_minute_of_core_and_bulk_rows(self):
         (self.root / "sys/phy0").mkdir(parents=True)
         (self.root / "sys/phy0/index").write_text("0\n")
-        self.env.update(FIXTURE_BUSY_STALLS="1", WAA_IEEE80211_SYS=str(self.root / "sys"))
+        self.env.update(FIXTURE_BUSY_STALLS="1", FIXTURE_PEER_RUNS="1", WAA_IEEE80211_SYS=str(self.root / "sys"))
         self.capture_road_ap()
         _, rows = self.car_session(24)
         refused = [r.decode().strip() for r in rows if b" log_rate_limited " in r]
         self.assertEqual(refused, [], "the feature displaced ordinary writer rows")
+        self.assertTrue(any(b" runs=" in r for r in rows if b" stall_path " in r))
+        self.assertTrue(any(b" run9=0/" in r for r in rows if b" txq " in r))
         start = int(rows[0].split()[0])
         saved_paths = omitted = 0
         for minute in range(1, 25):
@@ -2535,7 +2555,8 @@ class Storage(unittest.TestCase):
         # txq: five minutes (completions 8 digits), every status bucket present
         widest["txq"] = 12 + len(
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
-            ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
+            ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}"
+            f" run9={'9' * 10}/{'9' * 10}") + 1
         # Price even the longest text the selector reader accepts, plus daemon fields.
         reader = (Path(__file__).resolve().parents[2] / "daemon/fwread.c").read_text()
         pick_cap = int(re.search(r"static char pick_line\[(\d+)\]", reader)[1])

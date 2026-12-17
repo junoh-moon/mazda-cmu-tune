@@ -15,7 +15,7 @@
 @   +160 airtime sum lo/hi, +168 max, +172 the longest frame's rate word
 @   +176 pending snapshot flag, +180..+1851 pending 1672-byte record
 @   +1852 sole AP station mask, +1856..+3391 thirty-two 64-tick history bins
-@ Read-only debugfs node ieee80211/<phy>/wl12xx/txdiag_v2: 132-byte prefix or 1672 bytes, once per open.
+@ Read-only debugfs node ieee80211/<phy>/wl12xx/txdiag_v2: 132, 1672 or 1740 bytes, once per open.
 .syntax unified
 .arm
 .text
@@ -113,6 +113,32 @@ bucket:
     bl history_bin
     ldr r3,[sp]
     ldrb r2,[r3,#9]                @ severity: 3 retry exhaustion, 2 other failure, 1 success
+    @ Consecutive peer results with status 3 and ten failed ACKs, within
+    @ one tick. The private PS word holds PS in bit 0, tick in 1..6,
+    @ run in byte 1, peak (count << 8 | latest tick) in the top half.
+    cmp r2,#3
+    ldrbeq ip,[r3,#21]
+    cmpeq ip,#10
+    bne run_clear
+    ldrb ip,[r1,#24]
+    and lr,r0,#63
+    cmp lr,ip,lsr #1
+    ldrbeq r3,[r1,#25]
+    movne r3,#0
+    cmp r3,#255
+    addlo r3,r3,#1
+    strb r3,[r1,#25]
+    and ip,ip,#1
+    orr ip,ip,lr,lsl #1
+    strb ip,[r1,#24]
+    orr ip,lr,r3,lsl #8
+    ldrh r3,[r1,#26]
+    cmp ip,r3
+    strhhi ip,[r1,#26]
+    b history_failure
+run_clear:
+    mov ip,#0
+    strb ip,[r1,#25]
     cmp r2,#0
     bne history_failure
     and r3,r0,#32
@@ -212,12 +238,16 @@ stamp:
     bne stamp_store
     cmp r2,#0
     beq stamp_store
-    ldr r3,[r1,#24]
+    ldrb r3,[r1,#24]
+    and r3,r3,#1
     cmp r3,r7
     beq stamp_pop
 stamp_store:
     str r0,[r1,#20]
-    str r7,[r1,#24]
+    ldrb r3,[r1,#24]
+    bic r3,r3,#1
+    orr r3,r3,r7
+    strb r3,[r1,#24]
     add r2,r4,#0x1a8
     ldr r5,[r4,#0x1f8]
     add ip,ip,#80
@@ -301,7 +331,7 @@ register_diag:
 @ the oldest outstanding TX id's age (jiffies), airtime sum lo/hi/max, the longest frame's rate.
 reader:
     push {r4-r10,lr}
-    sub sp,sp,#1680
+    sub sp,sp,#1760
     mov r8,r1
     mov r9,r2
     mov r10,r3
@@ -408,8 +438,25 @@ clear_interval:
 to_user:
     mov r0,r5
     bl mutex_unlock
+    @ Split out the peaks only on the outgoing copy. A failed read leaves
+    @ a single pending record for either reader, including the old PS bit.
+    add r0,sp,#1680
+    ldr r2,run_magic
+    str r2,[r0],#4
+    add r1,sp,#168
+    mov ip,#32
+copy_runs:
+    ldr r2,[r1]
+    mov r3,r2,lsr #16
+    strh r3,[r0],#2
+    and r2,r2,#1
+    str r2,[r1],#48
+    subs ip,ip,#1
+    bne copy_runs
     add r3,sp,#8
-    movw r7,#1672
+    movw r7,#1740
+    cmp r9,r7
+    movwlo r7,#1672
     cmp r9,r7
     movlo r7,#132
     str r7,[sp]
@@ -435,7 +482,7 @@ unlock:
     bl mutex_unlock
     mov r0,r7
 finish:
-    add sp,sp,#1680
+    add sp,sp,#1760
     pop {r4-r10,pc}
 
 @ r0 = source, r1 = destination. Both are private or on the kernel stack.
@@ -451,6 +498,7 @@ snapshot_word:
 jiffies_ptr: .word jiffies
 magic: .ascii "WTR2"
 history_magic: .ascii "WSH1"
+run_magic: .ascii "WSR1"
 node_name: .asciz "txdiag_v2"
 .balign 4
 ops:                               @ struct file_operations of 3.0: owner, llseek, read, ..., open

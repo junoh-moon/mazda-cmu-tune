@@ -103,6 +103,7 @@ void fwr_stall_path(long long at, long long detect, long long end, struct fwr_pa
 struct fwr_air_bin {
     long long start;
     int state, covered;
+    int run; /* peak of consecutive peer 3/10 results on one tick: count << 8 | tick, -1 without a closed WSR1 bin */
     uint32_t good[2], result, detail[4], serial, ps, status_tick, oldest;
 };
 int fwr_air(long long from, long long to, struct fwr_air_bin *out, int max, const char **why);

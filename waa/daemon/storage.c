@@ -321,7 +321,9 @@ int log_key_row(const char *message)
                                         "no_dial_archives", "stall", "tcp_end", "agap", "wlfw",
                                         /* The selector's timings and core ticks share one key row, charged by strlen. */
                                         "fwgate", "fwread", "txq", "peer", "radio_pick", "radio_confirm",
-                                        "radio_identity", "radio_arm_selector_timeout"};
+                                        "radio_identity", "radio_arm_selector_timeout",
+                                        /* the chip's AP failure limit raised for the session, or why not */
+                                        "maxtx"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)

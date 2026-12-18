@@ -311,6 +311,30 @@ The Wi-Fi launcher publishes the same `radio_pick` row for native and shell admi
   The field is omitted if the read was unavailable, finished too late or would exceed the 39 bytes
   shared with the `fx` values. The hold is independent of the
   power-save samples in `ps=`. There is no new periodic read or change to the firmware.
+- **AP failure limit raised** (the cause of the owner's one-second music cuts, private research
+  `data-survey-20261218/maxtx18`). The driver gives the chip 100 consecutive failures per peer at every AP bring-up
+  (`wl1271_init_vif_specific` 0x14b48 → `wl1271_acx_ap_max_tx_retry` 0x11be8, command 58). One failure past it the
+  chip stops choosing that peer for 1,000,000 µs (0x25cd0) — the car's holds came 80–290 ms after the last success
+  while the phone was still sending, so most of each second was the hold itself. Firmware 7.3.10.0.142 reads the
+  limit at one place (0x25d2a), for that hold and the MAX_TX_RETRY notice (0x100000, which `hostapd` ignores with
+  `disassoc_low_ack=0`); frame retries (10/50), rate, power save and aggregation do not read it. Once a session,
+  ahead of the minute's reads, when the chip was identified as the stock image (both `fwid` words), the copy reads
+  the hold block (feature bit 2) and reads are not stopped for the boot, the worker: reads selector `0xf9` (role
+  +0, which only command 58 writes at 0x25cc0; limit +2; registered peers +10); only over the driver's 100, with
+  exactly one peer and a role the driver can make (0–5, `wl12xx_cmd_role_enable` 0x7da8), sends the stock
+  12-byte body (8 header bytes, role, 0, le16 65535) through the stock testmode configure (TI command 3, IE 58,
+  `wl1271_tm_cmd` 0x1bcac → `wl1271_cmd_configure`, the driver's own function and mutex) with `NLM_F_ACK`; reads
+  the block again. A role the chip does not have would make it answer 0xe and the driver queue a recovery
+  (`wl1271_cmd_send` 0x7cc4): the role is only ever the one read. 65535 holds only after 65,535 failures (u16,
+  `count+1 >= limit`); smaller raises (200, 255, 1000) can put a fresh hold right before the phone returns.
+  Row `maxtx state=<set|already|skip|fail> why=<-|peer|limit|read|role|ack|readback|timeout> [err=<errno>]
+  role=<r|-> was=<limit before|-> now=<limit after|-> ms=<worker time>` once a session it was asked (a key row).
+  `already`: the same AP kept 65535 (a reconnect); nothing is sent. A refused, unanswered or not-read-back command
+  (`fail`) is never sent again in that boot; its outcome can be 65535 (the stall rows' `hold=` shows the limit).
+  Undo: the next AP bring-up (a Wi-Fi restart or a reboot) writes the driver's 100; REMOVE leaves no daemon.
+  Known cost: a phone gone for about a second or more can now exhaust the queued frames instead of waiting for the
+  hold's expiry, so its return waits for the car's next TCP retransmission (the private `LIMIT.md` 1,090 ms case,
+  first success +191 ms); the car's returns came 0–300 ms after the hold began.
 - **Access point power-save eligibility**. With feature bit 3, selector `0xfa` reads the 24 bytes
   starting at `0x20007b28`. The first word contains the transmit permits and the sixth the registered
   peers (firmware 7.3.10.0.142 at `0xe71e` and `0xddf0`). Only slots 1–8 count. The daemon needs

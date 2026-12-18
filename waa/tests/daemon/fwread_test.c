@@ -66,6 +66,10 @@ static volatile struct {
     uint32_t reply_seq;
     int release_error, ptx_reads;
     long long hold_until;
+    /* "maxtx*" modes: the AP failure block at 0x20009104 (+0 role, +2 limit, +10 registered peers) and the
+       configure commands the stock driver received (wl1271_tm_cmd 0x1bcac -> wl1271_cmd_configure 0x9240) */
+    unsigned role, limit, peers, configures, recoveries;
+    uint8_t body[12];
 } *worker;
 static long long gate_at;
 static pid_t fixture_pid;
@@ -209,6 +213,36 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
         p32(out, 56);
         return 56;
     }
+    if (n == 64 && g16(q + 4) == FAMILY && q[16] == 45 && g32(q + 36) == 3) {
+        /* TI testmode command 3 (configure) as the car's stock wl12xx.ko takes it (md5 9fa74b60, wl1271_tm_cmd
+           0x1bcac): the IE id is the first byte of WL1271_TM_ATTR_IE_ID (u32 in wl1271_tm_policy .data 0x908),
+           WL1271_TM_ATTR_DATA (binary, at most 576 bytes) goes whole to wl1271_cmd_configure 0x9240 under the driver
+           mutex. The chip (7.3.10.0.142, 0x2cac0) looks the role up and answers 0xe when there is none, and the
+           driver then queues a recovery (wl1271_cmd_send 0x7cc4); an AP role's command 58 copies body bytes 8..11
+           to 0x20009104 (0x25cc0). Without NLM_F_ACK a success has no answer. */
+        if (g16(q + 6) != 5 || g32(q + 20) != 0x10008 || g32(q + 24) != 0 || g16(q + 28) != 36 ||
+            g16(q + 30) != (69 | 0x8000) || g32(q + 32) != 0x10008 || g32(q + 40) != 0x40008 || q[44] != 58 ||
+            g32(q + 48) != 0x30010)
+            abort(); /* not the request the stock parser takes as the daemon means it */
+        if (getpid() != fixture_pid)
+            worker->configures++;
+        memcpy((void *)worker->body, q + 52, 12);
+        int err = 0;
+        if (!strcmp(mode, "maxtx-lost")) { /* the chip took it, the acknowledgement never came */
+            worker->limit = g16(q + 52 + 10);
+            return 0;
+        }
+        if (!strcmp(mode, "maxtx-nack"))
+            err = -EBUSY;
+        else if (q[52 + 8] != worker->role)
+            err = -EIO, worker->recoveries++;
+        else if (strcmp(mode, "maxtx-ignore"))
+            worker->limit = g16(q + 52 + 10);
+        memset(out, 0, 36);
+        p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)err);
+        memcpy(out + 20, q, 16);
+        return 36;
+    }
     if (n != 48 || g16(q + 4) != FAMILY || q[16] != 45 || g32(q + 24) != 0 /* phy0 */ || g32(q + 36) != 2)
         return 0;
     unsigned sel = g32(q + 44) - 0xf0;
@@ -284,11 +318,17 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (sel == 7)
         word = 0x80caf080; /* the published TIM image signature */
     if (sel == 8)
-        word = !strcmp(mode, "psi-ambiguous") || !strcmp(mode, "stock") ? 0xd0582801 : 0x800ea909;
+        word = !strcmp(mode, "psi-ambiguous") || !strcmp(mode, "stock") ||
+               (!strncmp(mode, "maxtx", 5) && strcmp(mode, "maxtx-tim")) ? 0xd0582801 : 0x800ea909;
     p32(d + 12, word);
     /* Stock AP (0x25cd0, 0xe71e). A single peer in slot 3 with no failure
        timer and its power-save permit clear. */
-    if (sel == 9 && !strcmp(mode, "stall")) {
+    if (sel == 9 && !strncmp(mode, "maxtx", 5)) {
+        memset(d + 12, 0, 64);
+        d[12] = (uint8_t)worker->role;
+        p16(d + 14, worker->limit);
+        d[22] = (uint8_t)worker->peers;
+    } else if (sel == 9 && !strcmp(mode, "stall")) {
         while (worker->now < worker->hold_until)
             usleep(500);
         p16(d + 14, 100);
@@ -795,6 +835,75 @@ static void check_blocked_node(void)
     CHECK("both reads missing, counted as unreadable", r && !strcmp(r, "txq reads=0/2"));
 }
 
+/* The AP failure limit across sessions of one boot (one daemon): the real worker, the fake stock driver of the
+   "maxtx*" modes. Each step: a session, the image identified as the radio_pick claim says, the node read every
+   10 s. Returns 1 when every step wrote what it expects. */
+struct maxtx_step {
+    const char *mode;
+    unsigned feat, role, limit, peers; /* the node's features; the chip block before the session */
+    const char *row;                   /* the session's maxtx row (a substring), NULL for no row */
+    unsigned configures, body_role;    /* configure commands so far in the boot; the role the last one carried */
+    unsigned limit_after;              /* the chip's limit after the session */
+};
+static int maxtx_case(const char *fw, const struct maxtx_step *steps, unsigned nsteps)
+{
+    pid_t child = fork();
+    if (child < 0)
+        abort();
+    if (!child) {
+        fixture_pid = getpid();
+        snprintf(root, sizeof root, "/tmp/fwread-maxtx-%d", getpid());
+        char sys[300], pick[300], radio[300], boot[300], rm[300], line[96];
+        snprintf(sys, sizeof sys, "%s/sys", root);
+        snprintf(pick, sizeof pick, "%s/cmutune-radio", root);
+        snprintf(radio, sizeof radio, "%s/radio", root);
+        snprintf(boot, sizeof boot, "%s/boot_id", root);
+        setenv("WAA_IEEE80211_SYS", sys, 1);
+        setenv("WAA_RADIO_PICK", pick, 1);
+        setenv("WAA_RADIO_DIR", radio, 1);
+        setenv("WAA_BOOT_ID", boot, 1);
+        put_file("radio/state", "", 0);
+        put_file("boot_id", "0123abcd-0000-4000-8000-000000000001\n", 37);
+        put_file("sys/phy0/index", "0\n", 2);
+        /* the owner's car, 2026-12-18 (cmu-20261218-UWrt daemon.log): radio_pick driver=diag ... fw=stock
+           fwid=80caf080/d0582801 ident=chip */
+        snprintf(line, sizeof line, "radio_pick driver=diag reason=armed out=1 fw=%s\n", fw);
+        put_file("cmutune-radio", line, strlen(line));
+        now_ms = 100000;
+        worker->configures = worker->recoveries = 0;
+        worker->id_attempts[0] = worker->id_attempts[1] = 0;
+        int ok = 1;
+        for (unsigned s = 0; s < nsteps; s++) {
+            const struct maxtx_step *t = &steps[s];
+            node(t->feat, 5, 10);
+            worker->role = t->role, worker->limit = t->limit, worker->peers = t->peers;
+            session(t->mode);
+            for (int i = 0; i < 3; i++) {
+                run_for(600);
+                now_ms += 10000;
+                fwr_begin_pass(0);
+                fwr_diag_sample(now_ms);
+            }
+            run_for(600);
+            const char *row = row_with("maxtx ");
+            int good = (t->row ? row && strstr(row, t->row) && count_rows("maxtx ") == 1 : !row) &&
+                       worker->configures == t->configures && worker->limit == t->limit_after &&
+                       (!t->configures || worker->body[8] == t->body_role) && !worker->recoveries;
+            if (!good)
+                fprintf(stderr, "maxtx %s step %u: %s configures=%u limit=%u body_role=%u recoveries=%u\n", fw, s,
+                        row ? row : "(no row)", worker->configures, worker->limit, worker->body[8], worker->recoveries);
+            ok &= good;
+            fwr_session_end();
+            settle();
+        }
+        snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+        if (system(rm)) {}
+        _exit(ok ? 0 : 1);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 int main(int argc, char **argv)
 {
     fixture_pid = getpid();
@@ -845,6 +954,43 @@ int main(int argc, char **argv)
           fwid_case("ok", " fwid=", 1, 1, 0));
     CHECK("fwid: a late contradictory reply still vetoes the selector",
           fwid_case("late-psi", " fwid=", 0, 1, 0));
+    {   /* The AP failure limit 100 -> 65535 (maxtx18/README.md: command 58 is read only at 0x25d2a, for the
+           one-second hold and the 0x100000 notice; u16, compared as count+1 >= limit, 0 and 1 hold at once). */
+        static const struct maxtx_step set_again[] = {
+            {"maxtx", 0x107, 2, 100, 1, "maxtx state=set why=- role=2 was=100 now=65535", 1, 2, 65535},
+            /* the same AP: the limit is still ours, nothing is sent */
+            {"maxtx", 0x107, 2, 65535, 1, "maxtx state=already why=- role=2 was=65535 now=65535", 1, 2, 65535},
+            /* the AP was brought up again: the driver wrote its 100 (wl1271_init_vif_specific 0x14b48) */
+            {"maxtx", 0x107, 0, 100, 1, "maxtx state=set why=- role=0 was=100 now=65535", 2, 0, 65535}};
+        CHECK("maxtx: a verified stock chip gets 65535 once a session, read back, again after the driver's 100",
+              maxtx_case("stock", set_again, 3));
+        static const struct maxtx_step other[] = {
+            {"maxtx", 0x107, 2, 300, 1, "maxtx state=skip why=limit role=2 was=300 now=300", 0, 0, 300},
+            {"maxtx", 0x107, 2, 100, 0, "maxtx state=skip why=peer role=2 was=100 now=100", 0, 0, 100},
+            {"maxtx", 0x107, 2, 100, 2, "maxtx state=skip why=peer role=2 was=100 now=100", 0, 0, 100},
+            /* beyond the driver's role ids 0..5 (wl12xx_cmd_role_enable 0x7da8): never sent */
+            {"maxtx", 0x107, 6, 100, 1, "maxtx state=skip why=role role=6 was=100 now=100", 0, 0, 100},
+            /* the copy without the hold read (node feature 4): nothing asked, no row */
+            {"maxtx", 0x103, 2, 100, 1, NULL, 0, 0, 100},
+            {"maxtx", 0x107, 2, 100, 1, "maxtx state=set why=- role=2 was=100 now=65535", 1, 2, 65535}};
+        CHECK("maxtx: an unknown limit, not exactly one peer or an impossible role is left alone, the next session "
+              "still sets it", maxtx_case("stock", other, 6));
+        static const struct maxtx_step lost[] = {
+            {"maxtx-lost", 0x107, 2, 100, 1, "maxtx state=fail why=timeout role=- was=- now=-", 1, 2, 65535},
+            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100}};
+        CHECK("maxtx: an unanswered command is a failure, its outcome unknown, never resent this boot",
+              maxtx_case("stock", lost, 2));
+        static const struct maxtx_step tim[] = {{"maxtx-tim", 0x207, 2, 100, 1, NULL, 0, 0, 100}};
+        CHECK("maxtx: only the stock image the analysis covers (a tim image: nothing sent)", maxtx_case("tim", tim, 1));
+        static const struct maxtx_step nack[] = {
+            {"maxtx-nack", 0x107, 2, 100, 1, "maxtx state=fail why=ack err=-16 role=2 was=100 now=-", 1, 2, 100},
+            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100}};
+        CHECK("maxtx: a refused command is not sent again in this boot", maxtx_case("stock", nack, 2));
+        static const struct maxtx_step ignored[] = {
+            {"maxtx-ignore", 0x107, 2, 100, 1, "maxtx state=fail why=readback role=2 was=100 now=100", 1, 2, 100},
+            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100}};
+        CHECK("maxtx: a limit that does not read back is a failure for the boot", maxtx_case("stock", ignored, 2));
+    }
     CHECK("worker checks queued commands before another overdue gate sample", overdue_gate_case());
     CHECK("one wake counts both gate values and latches OFF", two_replies_case(0));
     CHECK("a filtered gate error still latches OFF", two_replies_case(1));
@@ -928,6 +1074,51 @@ int main(int argc, char **argv)
     CHECK("hold: two suspended slots are ambiguous", fwr_reply(a, m, FAMILY, 9, 9, &v) == -ENODATA);
     p32(a + 36, 4);
     CHECK("hold: wrong width refused", fwr_reply(a, m, FAMILY, 9, 9, &v) == 1);
+
+    /* ---- the AP failure limit: command 58 through the stock testmode configure (wl1271_tm_cmd 0x1bcac) with the
+       stock 12-byte body of wl1271_acx_ap_max_tx_retry 0x11be8 (8 header bytes the driver fills, role, 0, le16) */
+    {
+        uint8_t r[128], k[700];
+        size_t rn = fwr_maxtx_request(r, sizeof r, FAMILY, 11, 0, 2, FWR_MAXTX_LIMIT);
+        static const uint8_t wantx[64] = {
+            0x40, 0, 0, 0, FAMILY, 0, 5, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0x2d, 0, 0, 0, /* NLM_F_REQUEST|NLM_F_ACK */
+            8, 0, 1, 0, 0, 0, 0, 0,                                                  /* NL80211_ATTR_WIPHY 0 */
+            36, 0, 0x45, 0x80,                                                       /* TESTDATA, nested */
+            8, 0, 1, 0, 3, 0, 0, 0,                                                  /* CMD_ID: configure */
+            8, 0, 4, 0, 58, 0, 0, 0,                                                 /* IE_ID: ACX_MAX_TX_FAILURE */
+            16, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0xff, 0xff};                  /* DATA: role 2, limit 65535 */
+        CHECK("maxtx request: 64 bytes, configure command 58, role and le16 limit", rn == 64 && !memcmp(r, wantx, 64));
+        CHECK("maxtx request: too small a buffer", fwr_maxtx_request(r, 63, FAMILY, 11, 0, 2, 100) == 0);
+        CHECK("maxtx request: a role beyond a byte is refused", fwr_maxtx_request(r, sizeof r, FAMILY, 11, 0, 256, 100) == 0);
+        CHECK("maxtx request: a limit beyond 16 bits is refused",
+              fwr_maxtx_request(r, sizeof r, FAMILY, 11, 0, 2, 65536) == 0);
+        mode = "maxtx", worker->role = 2, worker->limit = 100, worker->recoveries = 0;
+        size_t kn = answer(r, rn, k);
+        CHECK("maxtx: the stock driver acknowledges the request and the chip takes the limit",
+              fwr_ack(k, kn, 11) == 0 && worker->limit == 65535 && !worker->recoveries);
+        CHECK("maxtx: an acknowledgement of another request is not ours", fwr_ack(k, kn, 12) == 1);
+        fwr_maxtx_request(r, sizeof r, FAMILY, 11, 0, 3, FWR_MAXTX_LIMIT);
+        kn = answer(r, rn, k);
+        CHECK("maxtx: a wrong role is refused and costs the driver a recovery (why the role is read, never guessed)",
+              fwr_ack(k, kn, 11) == -EIO && worker->limit == 65535 && worker->recoveries == 1);
+        CHECK("maxtx: a testmode answer is no acknowledgement", fwr_ack(a, m, 9) == 1);
+        unsigned role = 9, limit = 9, peers = 9;
+        fwr_request(q, sizeof q, FAMILY, 13, 0, FWR_HOLD);
+        worker->role = 2, worker->limit = 100, worker->peers = 1;
+        kn = answer(q, 48, k);
+        CHECK("maxtx block: role +0, limit +2, registered peers +10 of 0x20009104",
+              !fwr_maxtx_block(k, kn, FAMILY, 13, &role, &limit, &peers) && role == 2 && limit == 100 && peers == 1);
+        worker->peers = 0;
+        kn = answer(q, 48, k);
+        CHECK("maxtx block: no peer is still a reading", !fwr_maxtx_block(k, kn, FAMILY, 13, &role, &limit, &peers) &&
+                                                         peers == 0);
+        CHECK("maxtx block: another sequence is not ours", fwr_maxtx_block(k, kn, FAMILY, 14, &role, &limit, &peers) == 1);
+        p32(k + 36, 4);
+        CHECK("maxtx block: wrong width refused", fwr_maxtx_block(k, kn, FAMILY, 13, &role, &limit, &peers) == 1);
+        mode = "error", kn = answer(q, 48, k);
+        CHECK("maxtx block: the kernel's error is its errno", fwr_maxtx_block(k, kn, FAMILY, 13, &role, &limit, &peers) == -ENODEV);
+        mode = "ok";
+    }
 
     /* Command 10 on stock 7.3.10.0.142. At 0xddf0 the power-save path checks the
        slot registered at +20, then clears its bit in the first word on PM entry.

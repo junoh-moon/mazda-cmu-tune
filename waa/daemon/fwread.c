@@ -20,6 +20,8 @@
    - The node (every 10 s with driver_state): host residence of frames, the oldest outstanding frame's
      age, completions by outcome, the power-save bitmap with its status serial.
    - What the phone negotiated (one kernel line per successful add-peer), once per association.
+   - The one write: once a session on the identified stock chip, the AP failure limit 100 -> 65535 through the
+     stock testmode configure (fwread.h FWR_MAXTX_*, daemon README "AP failure limit raised"), read back.
    Rows: fwgate on change and at cost-window ends, txq every five minutes, peer once per association, the gate samples
    inside each stall row, radio_pick once, radio_confirm once a boot. */
 #define _GNU_SOURCE
@@ -242,7 +244,9 @@ static const uint8_t *attr(const uint8_t *p, size_t len, unsigned want, size_t *
     return hit;
 }
 
-int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned field, uint32_t *value)
+/* The copy's answer to seq for field: 0 and *data (command 10's echo, the bytes from +12); 1 not that answer;
+   the kernel's negative errno */
+static int testdata(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned field, const uint8_t **data)
 {
     if (field >= FWR_FIELDS || len < 20)
         return 1;
@@ -263,6 +267,61 @@ int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, uns
     if (!d || m != FWR_DATA_LEN || g16(d) != 10 || g16(d + 2) != 1 || g32(d + 4) != fwr_addr[field] ||
         g32(d + 8) != fwr_width[field])
         return 1;
+    *data = d;
+    return 0;
+}
+
+size_t fwr_maxtx_request(uint8_t *buf, size_t cap, uint16_t family, uint32_t seq, uint32_t phy, unsigned role,
+                         unsigned limit)
+{
+    if (cap < 64 || role > 255 || limit > 65535)
+        return 0;
+    memset(buf, 0, 64);
+    p32(buf, 64);
+    p16(buf + 4, family);
+    p16(buf + 6, 5); /* NLM_F_REQUEST | NLM_F_ACK: the configure branch answers nothing of its own */
+    p32(buf + 8, seq);
+    buf[16] = FWR_TESTMODE;
+    p16(buf + 20, 8), p16(buf + 22, 1), p32(buf + 24, phy);  /* NL80211_ATTR_WIPHY */
+    p16(buf + 28, 36), p16(buf + 30, 69 | 0x8000);            /* NL80211_ATTR_TESTDATA, nested */
+    p16(buf + 32, 8), p16(buf + 34, 1), p32(buf + 36, 3);     /* WL1271_TM_ATTR_CMD_ID: configure */
+    p16(buf + 40, 8), p16(buf + 42, 4), p32(buf + 44, FWR_MAXTX_IE); /* WL1271_TM_ATTR_IE_ID (u32, first byte) */
+    p16(buf + 48, 16), p16(buf + 50, 3);                      /* WL1271_TM_ATTR_DATA: the stock body */
+    buf[60] = (uint8_t)role;
+    p16(buf + 62, limit);
+    return 64;
+}
+
+int fwr_ack(const uint8_t *buf, size_t len, uint32_t seq)
+{
+    if (len < HDR + 4)
+        return 1;
+    size_t mlen = g32(buf);
+    if (mlen < HDR + 4 || mlen > len)
+        return 1;
+    int err = error_of(buf, mlen, seq);
+    return err < 0 ? 1 : -err;
+}
+
+int fwr_maxtx_block(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned *role, unsigned *limit,
+                    unsigned *peers)
+{
+    const uint8_t *d;
+    int rc = testdata(buf, len, family, seq, FWR_HOLD, &d);
+    if (rc)
+        return rc;
+    *role = d[12];
+    *limit = g16(d + 14);
+    *peers = d[22];
+    return 0;
+}
+
+int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned field, uint32_t *value)
+{
+    const uint8_t *d;
+    int rc = testdata(buf, len, family, seq, field, &d);
+    if (rc)
+        return rc;
     if (field == FWR_HOLD) {
         /* 7.3.10.0.142 AP: 0x25cd0 clears the armed flag and starts a one-second
            timer, 0x25dec clears its handle. Removal (0x25ed4) can leave a stale
@@ -412,15 +471,23 @@ void fwr_gate_sample(struct fwr_gate *g, long long at, int ok, uint32_t word)
 /* ---------------------------------------------------------------- the daemon side */
 /* A request: a field (netlink), or FWR_FILE followed by a path (a debugfs file the driver serves under its mutex:
    driver_state, txdiag_v2, fw-statistics); the answer of a file carries its bytes after it (rc of them). */
-enum { FWR_FILE = 0xff, FWR_GATE_MODE, FWR_STATE };
+enum { FWR_FILE = 0xff, FWR_GATE_MODE, FWR_STATE, FWR_MAXTX };
 struct req {
     uint32_t field, seq, cap;
 };
+/* FWR_MAXTX's outcome (rep.rc): the limit set and read back; already ours; left alone (a limit that is not the
+   driver's 100, no registered peer, the block unreadable); failed after the command (refused, or not read back) */
+enum { MAXTX_SET, MAXTX_ALREADY, MAXTX_SKIP_PEER, MAXTX_SKIP_LIMIT, MAXTX_SKIP_READ, MAXTX_SKIP_ROLE,
+       MAXTX_FAIL_ACK, MAXTX_FAIL_READBACK };
+enum { MAXTX_ROLE_MAX = 5 }; /* the stock driver's role ids: wl12xx_cmd_role_enable 0x7d94-0x7db0 (0..5) */
+#define MAXTX_UNKNOWN 0xffffffffu
 struct rep {
     uint32_t field, seq;
     int32_t rc;
     uint32_t value, us;
     int64_t at;
+    int32_t err;                /* FWR_MAXTX: the kernel's errno behind a skip or failure */
+    uint32_t role, was, after;  /* FWR_MAXTX: the block's role, its limit before and after (MAXTX_UNKNOWN) */
 };
 enum { RING_N = 64, TXQ_MINUTES = 5, GATE_COST_MINUTES = 10 };
 enum { ID_ATTEMPTS = 3 };
@@ -477,7 +544,9 @@ static struct {
     long long last_at;
     uint32_t serial0;
     int serial0_set;
+    int maxtx; /* the AP failure limit was asked for in this session */
 } fr = {.fd = -1, .gate = {.last = -1}};
+static int maxtx_off; /* a command the chip refused or did not keep: not sent again this boot */
 static int pick_loaded, pick_logged, pick_diag, confirmed, image_legacy, image_mismatch;
 static enum fwr_image image_claim;
 static unsigned image_seen, image_failed, id_attempts[2];
@@ -558,6 +627,89 @@ void fwr_begin_pass(int health)
         reap();
 }
 
+/* One request to the kernel and its answer: each kernel message goes to fn until one is ours (fn's rc != 1).
+   -EIO when it cannot be sent or no answer of ours came in four messages; -ETIMEDOUT after the socket's 1 s. */
+typedef int (*reply_fn)(const uint8_t *buf, size_t len, void *arg);
+static int exchange(int nl, uint8_t *buf, size_t cap, size_t n, reply_fn fn, void *arg)
+{
+    struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+    if (!n || sendto(nl, buf, n, 0, (struct sockaddr *)&kernel, sizeof kernel) != (ssize_t)n)
+        return -EIO;
+    for (int tries = 0; tries < 4; tries++) {
+        struct sockaddr_nl from;
+        socklen_t fl = sizeof from;
+        ssize_t got = recvfrom(nl, buf, cap, 0, (struct sockaddr *)&from, &fl);
+        if (got < 0)
+            return errno == EAGAIN || errno == EWOULDBLOCK ? -ETIMEDOUT : -errno;
+        if (fl < sizeof from || from.nl_pid != 0)
+            continue; /* not the kernel */
+        int rc = fn(buf, (size_t)got, arg);
+        if (rc != 1)
+            return rc;
+    }
+    return -EIO;
+}
+struct field_arg {
+    uint16_t family;
+    uint32_t seq;
+    unsigned field;
+    uint32_t *value;
+};
+static int field_fn(const uint8_t *buf, size_t len, void *arg)
+{
+    struct field_arg *a = arg;
+    return fwr_reply(buf, len, a->family, a->seq, a->field, a->value);
+}
+struct block_arg {
+    uint16_t family;
+    uint32_t seq;
+    unsigned role, limit, peers;
+};
+static int block_fn(const uint8_t *buf, size_t len, void *arg)
+{
+    struct block_arg *b = arg;
+    return fwr_maxtx_block(buf, len, b->family, b->seq, &b->role, &b->limit, &b->peers);
+}
+static int ack_fn(const uint8_t *buf, size_t len, void *arg)
+{
+    return fwr_ack(buf, len, *(uint32_t *)arg);
+}
+
+/* Read the AP failure block; only over the driver's own 100 and with a registered peer, send the limit with the role
+   the chip holds (a role the chip does not know costs a recovery: wl1271_cmd_send 0x7cc4), then read it back. */
+static void maxtx_apply(int nl, uint16_t family, uint32_t *seq, uint32_t phy, uint8_t *buf, size_t cap, struct rep *r)
+{
+    struct block_arg b = {family, ++*seq, 0, 0, 0};
+    r->role = r->was = r->after = MAXTX_UNKNOWN;
+    int rc = exchange(nl, buf, cap, fwr_request(buf, cap, family, b.seq, phy, FWR_HOLD), block_fn, &b);
+    if (rc) {
+        r->rc = MAXTX_SKIP_READ, r->err = rc;
+        return;
+    }
+    r->role = b.role, r->was = r->after = b.limit;
+    if (b.limit == FWR_MAXTX_LIMIT) {
+        r->rc = MAXTX_ALREADY;
+        return;
+    }
+    /* the one phone of a wireless session (the copy's hold read asks the same), a role the driver can have made */
+    if (b.limit != FWR_MAXTX_STOCK || b.peers != 1 || b.role > MAXTX_ROLE_MAX) {
+        r->rc = b.limit != FWR_MAXTX_STOCK ? MAXTX_SKIP_LIMIT : b.peers != 1 ? MAXTX_SKIP_PEER : MAXTX_SKIP_ROLE;
+        return;
+    }
+    uint32_t s = ++*seq;
+    rc = exchange(nl, buf, cap, fwr_maxtx_request(buf, cap, family, s, phy, b.role, FWR_MAXTX_LIMIT), ack_fn, &s);
+    if (rc) {
+        r->rc = MAXTX_FAIL_ACK, r->err = rc, r->after = MAXTX_UNKNOWN;
+        return;
+    }
+    unsigned role = b.role;
+    b.seq = ++*seq;
+    rc = exchange(nl, buf, cap, fwr_request(buf, cap, family, b.seq, phy, FWR_HOLD), block_fn, &b);
+    r->after = rc ? MAXTX_UNKNOWN : b.limit;
+    r->err = rc;
+    r->rc = !rc && b.limit == FWR_MAXTX_LIMIT && b.role == role ? MAXTX_SET : MAXTX_FAIL_READBACK;
+}
+
 static void worker(int fd, uint32_t phy, int netlink)
 {
     int nl = netlink ? socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 16 /* NETLINK_GENERIC */) : -1;
@@ -619,27 +771,18 @@ static void worker(int fd, uint32_t phy, int netlink)
             int n = read_text(in.raw + sizeof q, out + sizeof r, q.cap < FWR_FILE_MAX ? q.cap : FWR_FILE_MAX);
             r.rc = n;
             extra = n > 0 ? (size_t)n : 0;
-        } else if (family) {
-            size_t n = fwr_request(buf, sizeof buf, family, ++seq, phy, q.field);
+        } else if (q.field == FWR_MAXTX) {
             long long t0 = mono_us();
-            r.rc = -EIO;
-            if (n && sendto(nl, buf, n, 0, (struct sockaddr *)&kernel, sizeof kernel) == (ssize_t)n)
-                for (int tries = 0; tries < 4; tries++) {
-                    struct sockaddr_nl from;
-                    socklen_t fl = sizeof from;
-                    ssize_t got = recvfrom(nl, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
-                    if (got < 0) {
-                        r.rc = errno == EAGAIN || errno == EWOULDBLOCK ? -ETIMEDOUT : -errno;
-                        break;
-                    }
-                    if (fl < sizeof from || from.nl_pid != 0)
-                        continue; /* not the kernel */
-                    int rc = fwr_reply(buf, (size_t)got, family, seq, q.field, &r.value);
-                    if (rc != 1) {
-                        r.rc = rc;
-                        break;
-                    }
-                }
+            if (family)
+                maxtx_apply(nl, family, &seq, phy, buf, sizeof buf, &r);
+            else
+                r.rc = MAXTX_SKIP_READ, r.err = -ENOENT, r.role = r.was = r.after = MAXTX_UNKNOWN;
+            long long dt = mono_us() - t0;
+            r.us = dt > 0 ? (uint32_t)dt : 0;
+        } else if (family) {
+            struct field_arg a = {family, ++seq, q.field, &r.value};
+            long long t0 = mono_us();
+            r.rc = exchange(nl, buf, sizeof buf, fwr_request(buf, sizeof buf, family, seq, phy, q.field), field_fn, &a);
             long long dt = mono_us() - t0;
             r.us = dt > 0 ? (uint32_t)dt : 0;
             if (q.field == FWR_HOLD || q.field == FWR_PS_TX)
@@ -785,8 +928,48 @@ static void cost_answer(int64_t us, int timeout)
     }
 }
 
+/* Once a session, ahead of the minute's reads: the chip identified as the stock 7.3.10.0.142 the analysis covers
+   (both signature words), a copy that reads the hold block (node feature 4), reads not stopped for the boot. */
+static int maxtx_due(void)
+{
+    return !fr.maxtx && !maxtx_off && image_claim == PICK_STOCK && !image_mismatch &&
+           fwr_image_check(image_claim, image_seen, image_words) == IMAGE_VERIFIED && fr.have_last &&
+           (fr.last.feat & 4) && fr.cost.mode != FWR_OFF;
+}
+
+static void maxtx_row(const struct rep *r)
+{
+    static const char *const state[] = {"set", "already", "skip", "skip", "skip", "skip", "fail", "fail"};
+    static const char *const why[] = {"-", "-", "peer", "limit", "read", "role", "ack", "readback"};
+    char err[24] = "", role[12] = "-", was[12] = "-", after[12] = "-";
+    if (r->err)
+        snprintf(err, sizeof err, " err=%d", (int)r->err);
+    if (r->role != MAXTX_UNKNOWN)
+        snprintf(role, sizeof role, "%u", (unsigned)r->role);
+    if (r->was != MAXTX_UNKNOWN)
+        snprintf(was, sizeof was, "%u", (unsigned)r->was);
+    if (r->after != MAXTX_UNKNOWN)
+        snprintf(after, sizeof after, "%u", (unsigned)r->after);
+    unsigned k = r->rc >= 0 && r->rc <= MAXTX_FAIL_READBACK ? (unsigned)r->rc : MAXTX_FAIL_READBACK;
+    note("maxtx state=%s why=%s%s role=%s was=%s now=%s ms=%u", state[k], why[k], err, role, was, after,
+         (unsigned)(r->us / 1000));
+    if (k >= MAXTX_FAIL_ACK)
+        maxtx_off = 1;
+}
+
 static void answer(long long now, const struct rep *r)
 {
+    if (r->field == FWR_MAXTX) {
+        /* not charged to the read cost: three driver commands, once a session */
+        if (!fr.out || r->seq != fr.out_seq)
+            return;
+        fr.out = 0;
+        if (fr.stuck)
+            fr.stuck = 0; /* its timeout row was written */
+        else
+            maxtx_row(r);
+        return;
+    }
     /* Charge every completed chip read, even a reply from a sampler we already disabled.
        gate_on records the last command sent, so both replies pending on one wake keep their evidence. */
     cost_answer(r->us, r->rc == -ETIMEDOUT);
@@ -1016,6 +1199,11 @@ void fwr_tick(int64_t now, int64_t *until)
             fwr_gate_sample(&fr.gate, now, 0, 0);
             ring_put(now, '-');
         }
+        if (fr.out_field == FWR_MAXTX) {
+            /* the driver held it: whether the chip took the limit is unknown, the stall rows' hold= tells */
+            note("maxtx state=fail why=timeout role=- was=- now=- ms=%lld", now - fr.sent_at);
+            maxtx_off = 1;
+        }
         cost_answer(-1, 1);
     }
     if (fr.out || fr.late || !fr.ready)
@@ -1026,6 +1214,11 @@ void fwr_tick(int64_t now, int64_t *until)
             f = i;
     if (f == FWR_FIELDS && fr.cost.mode == FWR_OFF)
         return;
+    if (f == FWR_FIELDS && maxtx_due()) {
+        fr.maxtx = 1;
+        ask(now, FWR_MAXTX);
+        return;
+    }
     for (unsigned i = 0; i < FWR_FIELDS && f == FWR_FIELDS; i++)
         if (fr.queue & 1u << i)
             f = i;

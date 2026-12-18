@@ -995,8 +995,9 @@ class Storage(unittest.TestCase):
         # no_dial_archives: the touch screen's answer for a phone that never dialled (car/touch.sh, adv14c codex C3)
         # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
         # and stream-aac2 are of theirs
+        # maxtx: the one evidence that the chip's AP failure limit was raised in a session (fwread.c)
         for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish",
-                     "no_dial_archives", "stream-aac3", "stream_setup", "video_start"):
+                     "no_dial_archives", "stream-aac3", "stream_setup", "video_start", "maxtx"):
             self.assertEqual(cls.get(kind), "key", kind)
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):

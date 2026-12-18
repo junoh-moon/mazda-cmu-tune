@@ -24,6 +24,23 @@ size_t fwr_request(uint8_t *buf, size_t cap, uint16_t family, uint32_t seq, uint
    (slot << 1) | PS eligibility, or -ENODATA without one unambiguous peer. */
 int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned field, uint32_t *value);
 
+/* The AP's consecutive-failure limit (ACX_MAX_TX_FAILURE, command 58). Stock 7.3.10.0.142 reads it at one place
+   (0x25d2a): one failure past it suspends the peer for a second (0x25cd0) or posts MAX_TX_RETRY 0x100000; frame
+   retries, rate, power save and aggregation do not read it. The driver sends 100 at every AP bring-up
+   (wl1271_init_vif_specific 0x14b48 -> wl1271_acx_ap_max_tx_retry 0x11be8). The car's holds came 80-290 ms after
+   the last success while the phone kept sending (private research maxtx18/CAR-EVIDENCE.md, README.md).
+   NL80211_CMD_TESTMODE with NLM_F_ACK: TI command 3 (configure; stock wl1271_tm_cmd 0x1bcac), IE 58, DATA the stock
+   12-byte body: 8 bytes the driver fills, role, 0, le16 limit. 64 bytes; 0 when cap, role or limit do not fit. */
+enum { FWR_MAXTX_STOCK = 100, FWR_MAXTX_LIMIT = 65535, FWR_MAXTX_IE = 58 };
+size_t fwr_maxtx_request(uint8_t *buf, size_t cap, uint16_t family, uint32_t seq, uint32_t phy, unsigned role,
+                         unsigned limit);
+/* The kernel's acknowledgement of seq: 0 taken, its negative errno refused, 1 anything else. */
+int fwr_ack(const uint8_t *buf, size_t len, uint32_t seq);
+/* FWR_HOLD's answer as the AP failure block at 0x20009104: 0 and the role (+0, written only by command 58 at
+   0x25cc0), the limit (+2) and the registered peers (+10); otherwise as fwr_reply (1, or the kernel's errno). */
+int fwr_maxtx_block(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned *role, unsigned *limit,
+                    unsigned *peers);
+
 /* One complete txdiag_v2 record (patches/wl12xx_diag.s reader); 0 ok, -1 short or not ours. */
 struct fwr_diag {
     uint32_t ps, now, feat, serial, serial_at, epoch, n, sum_lo, sum_hi, max, invalid, acks, worst;

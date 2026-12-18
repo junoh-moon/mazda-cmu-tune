@@ -228,8 +228,11 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
             worker->configures++;
         memcpy((void *)worker->body, q + 52, 12);
         int err = 0;
-        if (!strcmp(mode, "maxtx-lost")) { /* the chip took it, the acknowledgement never came */
+        if (!strcmp(mode, "maxtx-lost") || !strcmp(mode, "maxtx-silent")) {
+            /* the chip took it, the acknowledgement never came: the worker's SO_RCVTIMEO; "maxtx-lost" holds the
+               worker past the coordinator's 1 s on the test clock (as "late-timeout"), "maxtx-silent" does not */
             worker->limit = g16(q + 52 + 10);
+            recv_timeout = 1;
             return 0;
         }
         if (!strcmp(mode, "maxtx-nack"))
@@ -238,6 +241,8 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
             err = -EIO, worker->recoveries++;
         else if (strcmp(mode, "maxtx-ignore"))
             worker->limit = g16(q + 52 + 10);
+        if (!err && !strcmp(mode, "maxtx-rolemove")) /* the block's role differs at the read back */
+            worker->role = q[52 + 8] + 1;
         memset(out, 0, 36);
         p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)err);
         memcpy(out + 20, q, 16);
@@ -364,7 +369,7 @@ ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, 
         return real(fd, buf, n, flags, from, fl);
     if (recv_timeout) {
         recv_timeout = 0;
-        if (!strcmp(mode, "late-timeout")) {
+        if (!strcmp(mode, "late-timeout") || !strcmp(mode, "maxtx-lost")) {
             long long release = worker->now + FWR_TIMEOUT_MS + 100;
             while (worker->now < release)
                 usleep(1000);
@@ -844,6 +849,7 @@ struct maxtx_step {
     const char *row;                   /* the session's maxtx row (a substring), NULL for no row */
     unsigned configures, body_role;    /* configure commands so far in the boot; the role the last one carried */
     unsigned limit_after;              /* the chip's limit after the session */
+    const char *also;                  /* a second maxtx row of the session (a substring), NULL for one row */
 };
 static int maxtx_case(const char *fw, const struct maxtx_step *steps, unsigned nsteps)
 {
@@ -886,7 +892,11 @@ static int maxtx_case(const char *fw, const struct maxtx_step *steps, unsigned n
             }
             run_for(600);
             const char *row = row_with("maxtx ");
-            int good = (t->row ? row && strstr(row, t->row) && count_rows("maxtx ") == 1 : !row) &&
+            int also = 0;
+            for (int i = 0; t->also && i < nrows; i++)
+                also |= !strncmp(rows[i], "maxtx ", 6) && strstr(rows[i], t->also) != NULL;
+            int good = (t->row ? row && strstr(row, t->row) && count_rows("maxtx ") == 1 + !!t->also : !row) &&
+                       (!t->also || also) &&
                        worker->configures == t->configures && worker->limit == t->limit_after &&
                        (!t->configures || worker->body[8] == t->body_role) && !worker->recoveries;
             if (!good)
@@ -957,38 +967,52 @@ int main(int argc, char **argv)
     {   /* The AP failure limit 100 -> 65535 (maxtx18/README.md: command 58 is read only at 0x25d2a, for the
            one-second hold and the 0x100000 notice; u16, compared as count+1 >= limit, 0 and 1 hold at once). */
         static const struct maxtx_step set_again[] = {
-            {"maxtx", 0x107, 2, 100, 1, "maxtx state=set why=- role=2 was=100 now=65535", 1, 2, 65535},
+            {"maxtx", 0x107, 2, 100, 1, "maxtx state=set why=- role=2 was=100 now=65535", 1, 2, 65535, NULL},
             /* the same AP: the limit is still ours, nothing is sent */
-            {"maxtx", 0x107, 2, 65535, 1, "maxtx state=already why=- role=2 was=65535 now=65535", 1, 2, 65535},
+            {"maxtx", 0x107, 2, 65535, 1, "maxtx state=already why=- role=2 was=65535 now=65535", 1, 2, 65535, NULL},
             /* the AP was brought up again: the driver wrote its 100 (wl1271_init_vif_specific 0x14b48) */
-            {"maxtx", 0x107, 0, 100, 1, "maxtx state=set why=- role=0 was=100 now=65535", 2, 0, 65535}};
+            {"maxtx", 0x107, 0, 100, 1, "maxtx state=set why=- role=0 was=100 now=65535", 2, 0, 65535, NULL}};
         CHECK("maxtx: a verified stock chip gets 65535 once a session, read back, again after the driver's 100",
               maxtx_case("stock", set_again, 3));
         static const struct maxtx_step other[] = {
-            {"maxtx", 0x107, 2, 300, 1, "maxtx state=skip why=limit role=2 was=300 now=300", 0, 0, 300},
-            {"maxtx", 0x107, 2, 100, 0, "maxtx state=skip why=peer role=2 was=100 now=100", 0, 0, 100},
-            {"maxtx", 0x107, 2, 100, 2, "maxtx state=skip why=peer role=2 was=100 now=100", 0, 0, 100},
+            {"maxtx", 0x107, 2, 300, 1, "maxtx state=skip why=limit role=2 was=300 now=300", 0, 0, 300, NULL},
+            {"maxtx", 0x107, 2, 100, 0, "maxtx state=skip why=peer role=2 was=100 now=100", 0, 0, 100, NULL},
+            {"maxtx", 0x107, 2, 100, 2, "maxtx state=skip why=peer role=2 was=100 now=100", 0, 0, 100, NULL},
             /* beyond the driver's role ids 0..5 (wl12xx_cmd_role_enable 0x7da8): never sent */
-            {"maxtx", 0x107, 6, 100, 1, "maxtx state=skip why=role role=6 was=100 now=100", 0, 0, 100},
+            {"maxtx", 0x107, 6, 100, 1, "maxtx state=skip why=role role=6 was=100 now=100", 0, 0, 100, NULL},
             /* the copy without the hold read (node feature 4): nothing asked, no row */
-            {"maxtx", 0x103, 2, 100, 1, NULL, 0, 0, 100},
-            {"maxtx", 0x107, 2, 100, 1, "maxtx state=set why=- role=2 was=100 now=65535", 1, 2, 65535}};
+            {"maxtx", 0x103, 2, 100, 1, NULL, 0, 0, 100, NULL},
+            {"maxtx", 0x107, 2, 100, 1, "maxtx state=set why=- role=2 was=100 now=65535", 1, 2, 65535, NULL}};
         CHECK("maxtx: an unknown limit, not exactly one peer or an impossible role is left alone, the next session "
               "still sets it", maxtx_case("stock", other, 6));
+        /* The coordinator's 1 s comes first (the worker held on the test clock past it): a timeout row, then the
+           worker's late answer with what it knows; reads stop for the boot as for any request the driver held. */
         static const struct maxtx_step lost[] = {
-            {"maxtx-lost", 0x107, 2, 100, 1, "maxtx state=fail why=timeout role=- was=- now=-", 1, 2, 65535},
-            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100}};
-        CHECK("maxtx: an unanswered command is a failure, its outcome unknown, never resent this boot",
+            {"maxtx-lost", 0x107, 2, 100, 1, "maxtx state=fail why=ack err=-110 role=2 was=100 now=- ms=", 1, 2,
+             65535, "maxtx state=fail why=timeout role=- was=- now=-"},
+            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100, NULL}};
+        CHECK("maxtx: an unanswered command is a failure (timeout row, then the late answer), never resent",
               maxtx_case("stock", lost, 2));
-        static const struct maxtx_step tim[] = {{"maxtx-tim", 0x207, 2, 100, 1, NULL, 0, 0, 100}};
+        /* The worker's own 1 s comes first: the same failure, and the same stop of the boot's reads. */
+        static const struct maxtx_step silent[] = {
+            {"maxtx-silent", 0x107, 2, 100, 1, "maxtx state=fail why=ack err=-110 role=2 was=100 now=- ms=", 1, 2,
+             65535, NULL},
+            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100, NULL}};
+        CHECK("maxtx: the worker's own receive timeout is the same failure", maxtx_case("stock", silent, 2));
+        static const struct maxtx_step moved[] = {
+            {"maxtx-rolemove", 0x107, 2, 100, 1, "maxtx state=fail why=readback role=2 was=100 now=65535", 1, 2,
+             65535, NULL},
+            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100, NULL}};
+        CHECK("maxtx: a read back under another role is a failure for the boot", maxtx_case("stock", moved, 2));
+        static const struct maxtx_step tim[] = {{"maxtx-tim", 0x207, 2, 100, 1, NULL, 0, 0, 100, NULL}};
         CHECK("maxtx: only the stock image the analysis covers (a tim image: nothing sent)", maxtx_case("tim", tim, 1));
         static const struct maxtx_step nack[] = {
-            {"maxtx-nack", 0x107, 2, 100, 1, "maxtx state=fail why=ack err=-16 role=2 was=100 now=-", 1, 2, 100},
-            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100}};
+            {"maxtx-nack", 0x107, 2, 100, 1, "maxtx state=fail why=ack err=-16 role=2 was=100 now=-", 1, 2, 100, NULL},
+            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100, NULL}};
         CHECK("maxtx: a refused command is not sent again in this boot", maxtx_case("stock", nack, 2));
         static const struct maxtx_step ignored[] = {
-            {"maxtx-ignore", 0x107, 2, 100, 1, "maxtx state=fail why=readback role=2 was=100 now=100", 1, 2, 100},
-            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100}};
+            {"maxtx-ignore", 0x107, 2, 100, 1, "maxtx state=fail why=readback role=2 was=100 now=100", 1, 2, 100, NULL},
+            {"maxtx", 0x107, 2, 100, 1, NULL, 1, 2, 100, NULL}};
         CHECK("maxtx: a limit that does not read back is a failure for the boot", maxtx_case("stock", ignored, 2));
     }
     CHECK("worker checks queued commands before another overdue gate sample", overdue_gate_case());

@@ -25,8 +25,8 @@ size_t fwr_request(uint8_t *buf, size_t cap, uint16_t family, uint32_t seq, uint
 int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned field, uint32_t *value);
 
 /* The AP's consecutive-failure limit (ACX_MAX_TX_FAILURE, command 58). Stock 7.3.10.0.142 reads it at one place
-   (0x25d2a): one failure past it suspends the peer for a second (0x25cd0) or posts MAX_TX_RETRY 0x100000; frame
-   retries, rate, power save and aggregation do not read it. The driver sends 100 at every AP bring-up
+   (0x25d2a): the limit-th consecutive failure (count+1 >= limit) suspends the peer for a second (0x25cd0) or posts
+   MAX_TX_RETRY 0x100000; frame retries, rate, power save and aggregation do not read it. The driver sends 100 at every AP bring-up
    (wl1271_init_vif_specific 0x14b48 -> wl1271_acx_ap_max_tx_retry 0x11be8). The car's holds came 80-290 ms after
    the last success while the phone kept sending (private research maxtx18/CAR-EVIDENCE.md, README.md).
    NL80211_CMD_TESTMODE with NLM_F_ACK: TI command 3 (configure; stock wl1271_tm_cmd 0x1bcac), IE 58, DATA the stock

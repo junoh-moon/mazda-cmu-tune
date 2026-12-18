@@ -475,8 +475,9 @@ enum { FWR_FILE = 0xff, FWR_GATE_MODE, FWR_STATE, FWR_MAXTX };
 struct req {
     uint32_t field, seq, cap;
 };
-/* FWR_MAXTX's outcome (rep.rc): the limit set and read back; already ours; left alone (a limit that is not the
-   driver's 100, no registered peer, the block unreadable); failed after the command (refused, or not read back) */
+/* FWR_MAXTX's outcome (rep.rc): the limit set and read back; already ours; left alone (not exactly one registered
+   peer, a limit that is not the driver's 100, the block unreadable, a role the driver cannot have made); failed
+   after the command (refused or unanswered, or not read back) */
 enum { MAXTX_SET, MAXTX_ALREADY, MAXTX_SKIP_PEER, MAXTX_SKIP_LIMIT, MAXTX_SKIP_READ, MAXTX_SKIP_ROLE,
        MAXTX_FAIL_ACK, MAXTX_FAIL_READBACK };
 enum { MAXTX_ROLE_MAX = 5 }; /* the stock driver's role ids: wl12xx_cmd_role_enable 0x7d94-0x7db0 (0..5) */
@@ -937,7 +938,9 @@ static int maxtx_due(void)
            (fr.last.feat & 4) && fr.cost.mode != FWR_OFF;
 }
 
-static void maxtx_row(const struct rep *r)
+static void cost_answer(int64_t us, int timeout);
+/* late: the answer came after the coordinator's 1 s and its timeout row */
+static void maxtx_row(const struct rep *r, int late)
 {
     static const char *const state[] = {"set", "already", "skip", "skip", "skip", "skip", "fail", "fail"};
     static const char *const why[] = {"-", "-", "peer", "limit", "read", "role", "ack", "readback"};
@@ -951,10 +954,12 @@ static void maxtx_row(const struct rep *r)
     if (r->after != MAXTX_UNKNOWN)
         snprintf(after, sizeof after, "%u", (unsigned)r->after);
     unsigned k = r->rc >= 0 && r->rc <= MAXTX_FAIL_READBACK ? (unsigned)r->rc : MAXTX_FAIL_READBACK;
-    note("maxtx state=%s why=%s%s role=%s was=%s now=%s ms=%u", state[k], why[k], err, role, was, after,
-         (unsigned)(r->us / 1000));
+    note("maxtx state=%s why=%s%s role=%s was=%s now=%s ms=%u%s", state[k], why[k], err, role, was, after,
+         (unsigned)(r->us / 1000), late ? " late=1" : "");
     if (k >= MAXTX_FAIL_ACK)
         maxtx_off = 1;
+    if (r->err == -ETIMEDOUT)
+        cost_answer(-1, 1); /* the worker's own 1 s: the same driver-held mutex as the coordinator's timeout */
 }
 
 static void answer(long long now, const struct rep *r)
@@ -964,10 +969,8 @@ static void answer(long long now, const struct rep *r)
         if (!fr.out || r->seq != fr.out_seq)
             return;
         fr.out = 0;
-        if (fr.stuck)
-            fr.stuck = 0; /* its timeout row was written */
-        else
-            maxtx_row(r);
+        maxtx_row(r, fr.stuck); /* after a timeout row too: its was/now tell what the chip kept */
+        fr.stuck = 0;
         return;
     }
     /* Charge every completed chip read, even a reply from a sampler we already disabled.
@@ -1036,6 +1039,11 @@ static int take(long long now, int wait_ms)
         fr.want = 1;
         if (fr.out && fr.out_field < FWR_ID_PSI)
             fr.queue |= 1u << fr.out_field;
+        if (fr.out && fr.out_field == FWR_MAXTX && !fr.stuck) {
+            /* gone with the command in flight: what the chip kept is unknown, it is not sent again */
+            note("maxtx state=fail why=worker role=- was=- now=- ms=%lld", now - fr.sent_at);
+            maxtx_off = 1;
+        }
         fr.out = fr.stuck = 0;
         fr.late = fr.file_seq = fr.state_seq = 0;
         fr.gate_on = 0;
@@ -1215,8 +1223,8 @@ void fwr_tick(int64_t now, int64_t *until)
     if (f == FWR_FIELDS && fr.cost.mode == FWR_OFF)
         return;
     if (f == FWR_FIELDS && maxtx_due()) {
-        fr.maxtx = 1;
         ask(now, FWR_MAXTX);
+        fr.maxtx = fr.out; /* a request that could not be handed to the worker is asked again */
         return;
     }
     for (unsigned i = 0; i < FWR_FIELDS && f == FWR_FIELDS; i++)

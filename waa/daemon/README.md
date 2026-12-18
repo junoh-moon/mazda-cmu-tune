@@ -313,8 +313,8 @@ The Wi-Fi launcher publishes the same `radio_pick` row for native and shell admi
   power-save samples in `ps=`. There is no new periodic read or change to the firmware.
 - **AP failure limit raised** (the cause of the owner's one-second music cuts, private research
   `data-survey-20261218/maxtx18`). The driver gives the chip 100 consecutive failures per peer at every AP bring-up
-  (`wl1271_init_vif_specific` 0x14b48 → `wl1271_acx_ap_max_tx_retry` 0x11be8, command 58). One failure past it the
-  chip stops choosing that peer for 1,000,000 µs (0x25cd0) — the car's holds came 80–290 ms after the last success
+  (`wl1271_init_vif_specific` 0x14b48 → `wl1271_acx_ap_max_tx_retry` 0x11be8, command 58). At the limit-th
+  consecutive failure (`count+1 >= limit`) the chip stops choosing that peer for 1,000,000 µs (0x25cd0) — the car's holds came 80–290 ms after the last success
   while the phone was still sending, so most of each second was the hold itself. Firmware 7.3.10.0.142 reads the
   limit at one place (0x25d2a), for that hold and the MAX_TX_RETRY notice (0x100000, which `hostapd` ignores with
   `disassoc_low_ack=0`); frame retries (10/50), rate, power save and aggregation do not read it. Once a session,
@@ -325,12 +325,18 @@ The Wi-Fi launcher publishes the same `radio_pick` row for native and shell admi
   12-byte body (8 header bytes, role, 0, le16 65535) through the stock testmode configure (TI command 3, IE 58,
   `wl1271_tm_cmd` 0x1bcac → `wl1271_cmd_configure`, the driver's own function and mutex) with `NLM_F_ACK`; reads
   the block again. A role the chip does not have would make it answer 0xe and the driver queue a recovery
-  (`wl1271_cmd_send` 0x7cc4): the role is only ever the one read. 65535 holds only after 65,535 failures (u16,
+  (`wl1271_cmd_send` 0x7cc4): the role is only ever the one read. The configure branch checks no chip state and
+  wakes nothing: the read just before it checked the state ON (0x1bbc0), an AP interface keeps the chip out of
+  sleep (`wl1271_ps_elp_sleep` 0xebe0, `wl1271_elp_work` 0xeaa4), and a recovery queued while the state is off ends
+  at once (`wl1271_recovery_work` 0x5c28). 65535 holds only after 65,535 failures (u16,
   `count+1 >= limit`); smaller raises (200, 255, 1000) can put a fresh hold right before the phone returns.
-  Row `maxtx state=<set|already|skip|fail> why=<-|peer|limit|read|role|ack|readback|timeout> [err=<errno>]
-  role=<r|-> was=<limit before|-> now=<limit after|-> ms=<worker time>` once a session it was asked (a key row).
-  `already`: the same AP kept 65535 (a reconnect); nothing is sent. A refused, unanswered or not-read-back command
-  (`fail`) is never sent again in that boot; its outcome can be 65535 (the stall rows' `hold=` shows the limit).
+  Row `maxtx state=<set|already|skip|fail> why=<-|peer|limit|read|role|ack|readback|timeout|worker> [err=<errno>]
+  role=<r|-> was=<limit before|-> now=<limit after|-> ms=<worker time> [late=1]` once a session it was asked (a key
+  row). `already`: the same AP kept 65535 (a reconnect); nothing is sent. A refused, unanswered, not-read-back or
+  orphaned command (`fail`) is never sent again while this daemon runs; its outcome can be 65535 (the stall rows'
+  `hold=` shows the limit). An unanswered command is the same event whichever 1 s comes first: the coordinator's
+  (`why=timeout`, then the worker's answer with `late=1`) or the worker's socket (`why=ack err=-110`); both stop
+  the boot's chip reads like any request the driver held.
   Undo: the next AP bring-up (a Wi-Fi restart or a reboot) writes the driver's 100; REMOVE leaves no daemon.
   Known cost: a phone gone for about a second or more can now exhaust the queued frames instead of waiting for the
   hold's expiry, so its return waits for the car's next TCP retransmission (the private `LIMIT.md` 1,090 ms case,

@@ -1035,12 +1035,34 @@ class WirelessEvidence(unittest.TestCase):
         with f.archive(r) as tar:
             return tar.extractfile(f.member(tar, 'collection.txt')).read().decode()
 
+    def car_awk(self, f, dead_on=None):
+        """Every awk of the save is the car's BusyBox 1.19.2 awk under qemu-arm.
+        dead_on: an awk program holding this text exits 1 without output, as
+        the car's awk did on the coverage program (below)."""
+        tools = f.root.parent / 'car-awk'
+        tools.mkdir()
+        dead = ('case "$*" in *%s*) echo "awk: Call to undefined function" >&2; exit 1;; esac\n'
+                % dead_on) if dead_on else ''
+        (tools / 'awk').write_text('#!/bin/sh\n%sexec %s awk "$@"\n' % (dead, shlex.join(
+            [QEMU, '-L', str(CAR_BUSYBOX.parent.parent), str(CAR_BUSYBOX)])))
+        (tools / 'awk').chmod(0o755)
+        f.env['PATH'] = str(tools) + os.pathsep + f.env['PATH']
+        # The stock awk reads "name (" as a call of a function "name".
+        probe = subprocess.run(['awk', 'BEGIN { a = "x"; b = a ("y") }'], env=f.env,
+                               capture_output=True, text=True)
+        self.assertIn('Call to undefined function', probe.stderr, 'not the stock awk')
+
+    @unittest.skipIf(CAR_SKIP, f'SKIP stock segment coverage on the car BusyBox awk: {CAR_SKIP}')
     def test_save_names_the_stock_segments_it_lacks(self):
         # Car boot 109 (2026-12-05): no daemon ran, nothing kept the ring's
         # oldest segments, and the save said wireless_oem_kept=0 beside
         # wireless_complete=yes. The save now names the stock segments of
         # each boot it holds neither kept nor from the ring, and is partial.
+        # The car's BusyBox 1.19.2 awk runs it: it read "out (" in the first
+        # version as a call, died, and the save said complete=yes anyway
+        # (qemu run mba-runs/q-1219-220917-893293, 2026-12-19).
         f = self.fixture(test_debug_export.DebugExportTests)
+        self.car_awk(f)
         state = f.base.parent / 'waa'
         state.mkdir(mode=0o700)
         boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
@@ -1067,6 +1089,17 @@ class WirelessEvidence(unittest.TestCase):
         report = self.saved_report(f)
         self.assertIn('wireless_oem_missing.%s=0001,0004\n' % self.OLD_BOOT, report)
         self.assertIn('wireless_oem_complete=no\n', report)
+
+    @unittest.skipIf(CAR_SKIP, f'SKIP stock segment coverage on the car BusyBox awk: {CAR_SKIP}')
+    def test_save_whose_coverage_check_died_is_not_complete(self):
+        # The coverage awk died on the car's awk and printed nothing, which
+        # read as "nothing missing". A check that did not finish says so.
+        f = self.fixture(test_debug_export.DebugExportTests)
+        self.car_awk(f, dead_on='wireless_oem_missing')
+        (f.base.parent / 'waa').mkdir(mode=0o700)
+        report = self.saved_report(f)
+        self.assertIn('wireless_oem_check=failed\nwireless_oem_complete=no\n', report)
+        self.assertNotIn('wireless_oem_complete=yes', report)
 
     def test_refused_launch_reports_missing_tail_through_stock_count(self):
         f = self.fixture(test_debug_export.DebugExportTests)

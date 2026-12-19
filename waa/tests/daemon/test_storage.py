@@ -996,8 +996,9 @@ class Storage(unittest.TestCase):
         # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
         # and stream-aac2 are of theirs
         # maxtx: the one evidence that the chip's AP failure limit was raised in a session (fwread.c)
+        # video_hold: the session's video summary at the phone's Bluetooth drop, before a power cut (main.c hangup)
         for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish",
-                     "no_dial_archives", "stream-aac3", "stream_setup", "video_start", "maxtx"):
+                     "no_dial_archives", "stream-aac3", "stream_setup", "video_start", "maxtx", "video_hold"):
             self.assertEqual(cls.get(kind), "key", kind)
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):
@@ -2387,7 +2388,7 @@ class Storage(unittest.TestCase):
         "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
-        "video_session": [" d=!p"],
+        "video_session": [" d=!p"], "video_hold": [" d=!p"],
         "video_gap": [" lag=4294967295o", " ", "x" * 180], "video_secs": ["9" * 199], "video_worst": [" lag=4294967295o", " ", "x" * 80],
     }
 
@@ -2543,7 +2544,7 @@ class Storage(unittest.TestCase):
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("stream.c", "stream_setup"), ("vwin.c", "vwin"),
-                           ("resources.c", "resources"), ("video.c", "video_session"), ("video.c", "video_gap"),
+                           ("resources.c", "resources"), ("video.c", "video_session"), ("video.c", "video_hold"), ("video.c", "video_gap"),
                            ("resources.c", "stall"), ("resources.c", "tcp_end"), ("fwread.c", "peer"),
                            ("fwread.c", "fwread"), ("fwread.c", "radio_confirm")):
             text = (daemon / file).read_text()

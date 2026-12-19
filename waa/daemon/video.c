@@ -16,6 +16,7 @@
  *   video_gap sid= at= ms= size= before= after= key= quiet= [context]   one per long arrival gap
  *   video_out_gaps sid= at=<ms>/<gap>,...
  *   video_session transport= sid= ... vdrop= (at the end)
+ *   video_hold transport= sid= ... vdrop=     (the same fields at the phone's Bluetooth drop, see video_hold)
  * video_session_begin/count: the frames and plays of this session for vwin.c (see video_session_count). */
 #define _GNU_SOURCE
 #include "video.h"
@@ -831,23 +832,36 @@ static void gap_rows(int end, int latency)
         vd.out_done = end ? out_max : limit > out_max ? limit : out_max;
 }
 
-static void session_rows(void)
+/* The record read for a summary row: 0 and its identity, or -1 (unreadable, or nothing new since the last
+ * session's video_session row: the row says none) */
+static int summary_record(long long id[4])
 {
-    if (read_state()) {
-        note("video_session transport=%s none", vd.transport);
-        return;
-    }
-    long long id[4] = {num("pid", -1), num("sid", -1), num("frames", -1), num("out", -1)};
-    if (!memcmp(id, vd.rep, sizeof id)) { /* nothing new since the last session's row */
-        note("video_session transport=%s none", vd.transport);
-        return;
-    }
-    memcpy(vd.rep, id, sizeof id);
-    char suffix[] = " d=!?";
+    if (read_state())
+        return -1;
+    long long now[4] = {num("pid", -1), num("sid", -1), num("frames", -1), num("out", -1)};
+    memcpy(id, now, sizeof now);
+    return memcmp(id, vd.rep, 4 * sizeof *id) ? 0 : -1;
+}
+/* the decoder fallback's cause on a summary row (" d=!<cause>"), or "" */
+static const char *summary_mark(char suffix[6])
+{
+    strcpy(suffix, " d=!?");
     const char *cause = value("fallback");
     if (cause && *cause && strchr("put1", *cause) && strchr(" \n", cause[1]))
         suffix[4] = *cause == '1' ? '\0' : *cause;
     else suffix[0] = '\0';
+    return suffix;
+}
+
+static void session_rows(void)
+{
+    long long id[4];
+    char suffix[6];
+    if (summary_record(id)) {
+        note("video_session transport=%s none", vd.transport);
+        return;
+    }
+    memcpy(vd.rep, id, sizeof id);
     note("video_session transport=%s sid=%lld ended=%lld starts=%lld frames=%lld/%lld bytes=%lld keys=%lld "
          "fails=%lld frame_max=%lld in_gaps=%lld/%lld/%lld in_max=%lld@%lld out_gaps=%lld/%lld/%lld "
          "out_max=%lld@%lld first_ms=%lld last_ms=%lld probe=%lld vdrop=%s%s",
@@ -855,7 +869,30 @@ static void session_rows(void)
          num("fails", -1), num("frame_max", -1), num("gap100", -1), num("gap250", -1), num("gap500", -1),
          num("gap_max", -1), num("gap_at", -1), num("out_gap100", -1), num("out_gap250", -1),
          num("out_gap500", -1), num("out_max", -1), num("out_at", -1), num("first_ms", -1), num("last_ms", -1),
-         num("probe", -1), vdrop(), suffix);
+         num("probe", -1), vdrop(), summary_mark(suffix));
+}
+
+/* The video_session fields of a session still running when the phone's Bluetooth link dropped (main.c hangup),
+ * under their own kind: a power cut before the receiver ends the session keeps them (upload cmu-20261219-_OXH
+ * boot 0018). It leaves vd.rep and the end count's read alone, so the end still writes its own video_session. */
+void video_hold(const char *transport)
+{
+    long long id[4];
+    char suffix[6];
+    if (!vd.on || strcmp(vd.transport, transport))
+        return;
+    if (summary_record(id)) {
+        note("video_hold transport=%s none", vd.transport);
+        return;
+    }
+    note("video_hold transport=%s sid=%lld ended=%lld starts=%lld frames=%lld/%lld bytes=%lld keys=%lld "
+         "fails=%lld frame_max=%lld in_gaps=%lld/%lld/%lld in_max=%lld@%lld out_gaps=%lld/%lld/%lld "
+         "out_max=%lld@%lld first_ms=%lld last_ms=%lld probe=%lld vdrop=%s%s",
+         vd.transport, id[1], num("ended", -1), num("starts", -1), id[2], id[3], num("bytes", -1), num("keys", -1),
+         num("fails", -1), num("frame_max", -1), num("gap100", -1), num("gap250", -1), num("gap500", -1),
+         num("gap_max", -1), num("gap_at", -1), num("out_gap100", -1), num("out_gap250", -1),
+         num("out_gap500", -1), num("out_max", -1), num("out_at", -1), num("first_ms", -1), num("last_ms", -1),
+         num("probe", -1), vdrop(), summary_mark(suffix));
 }
 
 /* The producer retains several completed Plays, including one that preceded

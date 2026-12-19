@@ -47,8 +47,10 @@ The CMU TUNE stages:
    start-up video, only when the system is confirmed ready; G3-6 remove the rear-camera warning
    text.
 4. **Track functions (long term, like TrackTune).** Lap timing, USB drive logs (CSV, VBO,
-   RaceChrono, GPX), G plot, corner statistics, shift light. The GPS is probably 2 Hz, and a faster
-   rate would need the stock navigation off the receiver, which conflicts with P-2.
+   RaceChrono, GPX), G plot, corner statistics, shift light. Positions reach us at 1 Hz (measured
+   on this car on 2026-12-19: AA DR fix interval median 1.003 s, stock `$GPRMC` every 1.000 s),
+   so lap timing from position must interpolate. The receiver might manage about 2 Hz, but only
+   with the stock navigation off it, which conflicts with P-2.
 
 Outside the stages: wireless Android Auto (`waa/`) and AA DR, whose own goals G1-G3 are in
 `aa-dr/docs/STATUS_KO.md` (a different numbering from the stages above).

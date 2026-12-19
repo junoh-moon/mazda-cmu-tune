@@ -319,14 +319,16 @@ waa_oem_coverage() {
        IFS= read -r header < "$wireless/decision-startup.txt" && [ "$header" = "boot=$waa_boot refused" ]; then
         waa_last=$(stock_last_segment "$ROOT/var/log/running_log/count.bin") || waa_last=
     fi
-    waa_missing=$(for file in "$wireless"/oem-[0-9]*.tar.gz "$stage"/oem-logs/running/log_[0-9]*.tar.gz.txt; do
+    # A coverage check that dies prints nothing: that is not "nothing missing".
+    waa_missing=$( { for file in "$wireless"/oem-[0-9]*.tar.gz "$stage"/oem-logs/running/log_[0-9]*.tar.gz.txt; do
             [ -f "$file" ] && echo "${file##*/}"
         done | awk -v boot="$waa_boot" -v last="$waa_last" '
             BEGIN { if (last != "") { seen[boot] = 1; top[boot] = last + 0 } }
             { b = boot; n = $0 }
             sub(/^oem-[0-9]+\./, "", n) { b = substr(n, 1, index(n, ".") - 1); sub(/^[^.]*\./, "", n) }
             sub(/^log_/, "", n) && sub(/\.tar\.gz(\.txt)?$/, "", n) && n ~ /^[0-9]+$/ {
-                n += 0; have[b "," n] = 1
+                # BusyBox 1.19.2 awk reads "0011" as octal (9): drop the leading zeros first.
+                sub(/^0+/, "", n); n += 0; have[b "," n] = 1
                 if (!seen[b] || n > top[b]) top[b] = n
                 seen[b] = 1
             }
@@ -336,12 +338,13 @@ waa_oem_coverage() {
                     for (i = 0; i <= top[b]; i++) {
                         if (have[b "," i]) continue
                         j = i; while (j < top[b] && !have[b "," (j + 1)]) j++
-                        out = out (out == "" ? "" : ",") sprintf("%04d", i) (j > i ? sprintf("-%04d", j) : "")
+                        # Not "out (...)": BusyBox 1.19.2 awk reads that as a call of a function "out".
+                        out = (out == "" ? "" : out ",") sprintf("%04d", i) (j > i ? sprintf("-%04d", j) : "")
                         i = j
                     }
                     if (out != "") print "wireless_oem_missing." b "=" out
                 }
-            }' | sort)
+            }' || echo 'wireless_oem_check=failed'; } | sort)
     if [ -n "$waa_missing" ]; then
         printf '%s\nwireless_oem_complete=no\n' "$waa_missing" >> "$report"
         diagnostic_partial=1

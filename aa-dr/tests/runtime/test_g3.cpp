@@ -11,7 +11,6 @@
 #include "runtime/g3_heading.h"
 #include "runtime/g3_send.h"
 #include "navigation/pipeline.h"
-#include "navigation/channel.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -3333,11 +3332,11 @@ static void after_save_logs() {
         case 6: { navigation::RawEvent e=stop_event(navigation::YAW,r.now+=100000000ULL,++r.seq,0);   // a new source epoch
             e.epoch=8;r.w.turn(e);ended=r.turn();break; }
         case 7:   // a rejected message (a bad record, a new source: not only lost datagrams)
-            r.w.rejected(navigation::receive_lost(navigation::RECEIVE_DECODE));ended=r.turn();break;
+            r.w.rejected(false);ended=r.turn();break;
         case 8: { navigation::RawEvent e=stop_event(navigation::YAW,r.now-50000000ULL,++r.seq,0);     // time runs backwards
             r.w.turn(e);ended=r.turn();break; }
         case 9:   // datagrams lost while moving: the turn in them is unknown
-            r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE));ended=r.turn();break;
+            r.w.rejected(true);ended=r.turn();break;
         }
         CHECK(ended && token_of(d)==end_line(BOOT_B,cases[i].why) && disk(d).state=='M');
         CHECK(!r.w.park_due(r.now+10*S));
@@ -3399,17 +3398,17 @@ static void after_save_logs() {
           r.now+=100000000ULL;
           const navigation::RawEvent p=stop_event(navigation::WHEELS,r.now,++r.seq,kind==6?0.54:0);
           if(kind==7) {
-              r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE),&p);
+              r.w.rejected(true,&p);
               CHECK(!r.turn());
               r.yaw=false;
               CHECK(r.run(3.6,0,0.2) && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
               chain_expect(d,"observation_ended","ended");continue;
           }
-          r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE),&p);
+          r.w.rejected(true,&p);
           CHECK(r.turn() && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
           chain_expect(d,"observation_ended","ended");continue;
       }
-      r.w.rejected(navigation::receive_lost(kind==2?navigation::RECEIVE_DECODE:navigation::RECEIVE_SEQUENCE));
+      r.w.rejected(kind!=2);
       if(kind==2) { CHECK(r.turn() && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));continue; }
       CHECK(!r.turn());
       if(kind==1) {
@@ -3443,7 +3442,7 @@ static void after_save_logs() {
       StopRun r(b,h,20);
       CHECK(!r.run(7.2,9,10) && !r.run(0,0,1) && disk(d).state=='M');
       r.wheels=r.yaw=false;CHECK(!r.run(0,0,0.3));r.wheels=r.yaw=true;
-      r.w.rejected(navigation::receive_lost(navigation::RECEIVE_STALE));
+      r.w.rejected(true);
       CHECK(!r.run(0,0,10));
       const G3Record rec=disk(d);
       CHECK(rec.state=='S' && rec.flags==7 && rec.heading_cdeg>=28995 && rec.heading_cdeg<=29005);
@@ -3465,7 +3464,7 @@ static void after_save_logs() {
       StopRun r(b,h,20);
       CHECK(!r.run(7.2,9,10) && !r.run(0,0,4.7) && disk(d).state=='M');
       r.wheels=r.yaw=false;CHECK(!r.run(0,0,0.3));r.wheels=r.yaw=true;
-      r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE));
+      r.w.rejected(true);
       r.now+=100000000ULL;
       const navigation::RawEvent w=stop_event(navigation::WHEELS,r.now,++r.seq,0);r.w.wheel(r.now,w.raw);r.w.turn(w);
       CHECK(!r.turn() && disk(d).state=='M');

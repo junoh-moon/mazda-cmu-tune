@@ -1317,15 +1317,14 @@ void worker_turn(uint64_t now) {
             // its values as runtime.cpp passes d.rejected (a first datagram
             // after the close keeps its recorded reason: the receiver checks
             // it before the sequence).
-            if (g3_after_state == 1 &&
-                g3_busy_fate(r.rejected_decoded && r.rejected.received_ns ? r.rejected.received_ns : r.t) != 1)
-                g3_after.rejected(r.rejected_decoded && N::receive_lost(r.rejected_reason),
-                                  r.rejected_decoded && r.rejected_values ? &r.rejected : 0);
+            if (g3_after_state == 1 && g3_busy_fate(r.t) != 1)
+                g3_after.rejected(r.rejected_decoded && r.rejected_reason == N::RECEIVE_SEQUENCE,
+                                  r.rejected_values ? &r.rejected : 0);
         } else {
             const int busy = g3_after_state == 1 ? g3_busy_fate(r.event.received_ns) : 0;
             // The receiver decodes the rejected datagram (MotionCursor::check
             // only refused its sequence number): runtime.cpp passes it on.
-            if (busy == 2) g3_after.rejected(N::receive_lost(N::RECEIVE_SEQUENCE), &r.event);
+            if (busy == 2) g3_after.rejected(true, &r.event);
             uint64_t missing = 0, span = 0;
             if (motion_gap.accept(r.event, &missing, &span) == R::MotionGapTracker::TOO_LARGE)
                 nav.exclude_reverse(N::LATCH_CLEAR_INPUT_GAP);

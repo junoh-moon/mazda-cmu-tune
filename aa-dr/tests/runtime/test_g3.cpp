@@ -11,6 +11,7 @@
 #include "runtime/g3_heading.h"
 #include "runtime/g3_send.h"
 #include "navigation/pipeline.h"
+#include "navigation/channel.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -3307,7 +3308,7 @@ static void after_save_logs() {
     //    and so do the wheel watch's blind triggers and the 60 degree limit.
     struct Case { const char* why;int kind; } cases[]={
         {"stop_yaw_break",0},{"stop_blind_gap",1},{"stop_blind_silent",2},{"stop_unc",3},{"stop_wheel_bad",4},
-        {"stop_yaw_break",5},{"stop_yaw_break",6},{"stop_yaw_break",7},{"stop_yaw_break",8}};
+        {"stop_yaw_break",5},{"stop_yaw_break",6},{"stop_yaw_break",7},{"stop_yaw_break",8},{"stop_yaw_break",9}};
     for(unsigned i=0;i<sizeof cases/sizeof cases[0];++i) {
         const std::string d=temp_dir();chain_boot_a(d);
         ChainBoot b(d,BOOT_B);stop_moving_b(b);
@@ -3331,10 +3332,12 @@ static void after_save_logs() {
             e.raw[0]=4*4095;r.w.turn(e);ended=r.turn();break; }
         case 6: { navigation::RawEvent e=stop_event(navigation::YAW,r.now+=100000000ULL,++r.seq,0);   // a new source epoch
             e.epoch=8;r.w.turn(e);ended=r.turn();break; }
-        case 7:   // a rejected message
-            r.w.fault();ended=r.turn();break;
+        case 7:   // a rejected message (a bad record, a new source: not only lost datagrams)
+            r.w.rejected(navigation::receive_lost(navigation::RECEIVE_DECODE));ended=r.turn();break;
         case 8: { navigation::RawEvent e=stop_event(navigation::YAW,r.now-50000000ULL,++r.seq,0);     // time runs backwards
             r.w.turn(e);ended=r.turn();break; }
+        case 9:   // datagrams lost while moving: the turn in them is unknown
+            r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE));ended=r.turn();break;
         }
         CHECK(ended && token_of(d)==end_line(BOOT_B,cases[i].why) && disk(d).state=='M');
         CHECK(!r.w.park_due(r.now+10*S));
@@ -3352,6 +3355,76 @@ static void after_save_logs() {
       navigation::RawEvent e=stop_event(navigation::YAW,r.now+50000000ULL,++r.seq,0);e.raw[0]=0;r.w.turn(e);
       CHECK(!r.run(0,30,2.5));
       const G3Record rec=disk(d);CHECK(rec.state=='S' && rec.heading_cdeg==20000 && token_of(d)==token_line(BOOT_B)); }
+    //    Lost datagrams while the car stands (boot 21 of the 2026-12-19
+    //    upload): the worker read nothing while it closed the capture (at
+    //    least 574 ms), the socket queue (11 datagrams) overflowed, the
+    //    producer dropped what came next, and the first datagram after that
+    //    was rejected as a sequence gap. Before: that rejection ended the
+    //    observation (stop_yaw_break) and the next start refused the S record
+    //    the car still stood on. Now a gap of lost datagrams that begins with
+    //    all four wheels exactly at zero since before the last yaw event ends
+    //    nothing when the first wheel event after it is exactly zero too; the
+    //    yaw window across the gap is integrated as a moving one (its turn
+    //    and the uncertainty terms), so whatever the yaw stream missed is in
+    //    the heading and its budget.
+    //    kind 0: parked (S on disk at the stop): nothing changes, C carries.
+    //    kind 1: the first wheel event after the gap moves: stop_yaw_break.
+    //    kind 2: a rejection that is not only lost datagrams: stop_yaw_break.
+    //    kind 3: the first yaw window after the gap reads 20 deg/s: 8 degrees
+    //            over the 0.4 s window, the departure mark, then the new S.
+    //    kind 4: a gap over 2 s: the wheel watch's blind gap, as before.
+    for(int kind=0;kind<5;++kind) {
+      const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      CHECK(landed(b)=="MTS");
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      CHECK(h.on && h.parked && h.token);
+      StopRun r(b,h,0);
+      const uint32_t seq=disk(d).seq;
+      CHECK(!r.run(0,0,1));
+      const double unc=r.w.h.unc,deg=r.w.h.deg;
+      r.wheels=r.yaw=false;CHECK(!r.run(0,0,kind==4?2.1:0.3));r.wheels=r.yaw=true;   // events lost
+      r.w.rejected(navigation::receive_lost(kind==2?navigation::RECEIVE_DECODE:navigation::RECEIVE_SEQUENCE));
+      if(kind==2) { CHECK(r.turn() && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));continue; }
+      CHECK(!r.turn());
+      if(kind==1) {
+          CHECK(r.run(3.6,0,0.1) && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
+          chain_expect(d,"observation_ended","ended");continue;
+      }
+      if(kind==4) { CHECK(r.run(0,0,0.1) && token_of(d)==end_line(BOOT_B,"stop_blind_gap"));continue; }
+      if(kind==3) {
+          CHECK(!r.run(0,20,0.1) && fabs(r.w.h.deg-deg-8.0)<0.01 && disk(d).state=='M');
+          chain_expect(d,"moving_at_end","bbbbbbbb");
+          CHECK(!r.run(0,0,6));
+          const G3Record rec=disk(d);
+          CHECK(rec.state=='S' && rec.flags==7 && abs(rec.heading_cdeg-int(lround(deg*100))-800)<=1);
+          ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart"));
+          continue;
+      }
+      CHECK(!r.run(0,0,60) && !r.w.broke);
+      // The 0.4 s window from the last yaw event before the gap:
+      // 0.0023 rad/s, 0.053 degrees; no turn at the zero reading.
+      CHECK(r.w.h.unc-unc>0.05 && r.w.h.unc-unc<0.056 && fabs(r.w.h.deg-deg)<1e-9);
+      CHECK(disk(d).state=='S' && disk(d).seq==seq && token_of(d)==token_line(BOOT_B));
+      ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart"));
+    }
+    //    The same gap while the watch still waits for the standstill record
+    //    (the boot 114 drive: moving at the stop, then parked): the S record
+    //    is written with the gap's window in its uncertainty, and C carries.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,9,10) && !r.run(0,0,1) && disk(d).state=='M');
+      r.wheels=r.yaw=false;CHECK(!r.run(0,0,0.3));r.wheels=r.yaw=true;
+      r.w.rejected(navigation::receive_lost(navigation::RECEIVE_STALE));
+      CHECK(!r.run(0,0,10));
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.flags==7 && rec.heading_cdeg>=28995 && rec.heading_cdeg<=29005);
+      // Case 1 above stores 808..818 without the gap; the gap adds 0.053 degrees.
+      CHECK(rec.unc_cdeg>=812 && rec.unc_cdeg<=824);
+      CHECK(token_of(d)==token_line(BOOT_B));
+      ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
     //    Review P2 (yaw loss): parked with its S on disk, the yaw stream
     //    stops and never comes back, then the car rolls on. Before: the S
     //    stayed and the next start carried it, whatever the car turned. Now

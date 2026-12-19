@@ -246,13 +246,15 @@ class G3CaptureStopReplay(unittest.TestCase):
     --g3-stop-at hands the tracker's heading to the post-stop watch, and the
     replay's pipeline and tracker run on as the reference."""
 
-    def stop_rows(self, at_s, yaw_end=None, yaw_offset=0.0, gear=True):
+    def stop_rows(self, at_s, yaw_end=None, yaw_offset=0.0, gear=True, busy_ms=None):
         with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
                 tempfile.TemporaryDirectory() as store:
             base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=yaw_end,
                                yaw_offset=yaw_offset, gear=gear)
-            result = replay(trip, os.path.join(out, "on"), "on", store,
-                            ["--g3-garage", "on", "--g3-stop-at", str(int(at_s * 1e9))])
+            extra = ["--g3-garage", "on", "--g3-stop-at", str(int(at_s * 1e9))]
+            if busy_ms is not None:
+                extra += ["--g3-stop-busy", str(busy_ms)]
+            result = replay(trip, os.path.join(out, "on"), "on", store, extra)
             self.assertEqual(result.returncode, 0, result.stderr)
             return [r for r in g3_rows(os.path.join(out, "on.g3.jsonl")) if r["kind"] == "g3_stop_replay"]
 
@@ -316,6 +318,29 @@ class G3CaptureStopReplay(unittest.TestCase):
         # replay's "parked" row is marked as the computation experiment it is.
         rows = self.stop_rows(200.0)
         self.assertEqual([(r["event"], r["forced"]) for r in rows[:2]], [("handover", 1), ("parked", 1)], rows)
+
+    def test_datagrams_lost_while_the_capture_closes_on_a_parked_car(self):
+        # Boot 21 of the 2026-12-19 upload: SAVE LOGS on a parked car, the
+        # worker read nothing for at least 574 ms while it closed the
+        # capture, the motion socket queue (11 datagrams) overflowed and the
+        # first datagram after the close was rejected as a sequence gap.
+        # Here the stop at 200 s (standing since 190 s, 10 Hz wheel and yaw
+        # pairs as on the car) and 700 ms without reading: 11 datagrams wait,
+        # 3 are dropped, the next is rejected. Before: "broke" with
+        # stop_yaw_break, and the next start refused the parked record. Now
+        # the rows are those of the same stop without the gap.
+        plain = self.stop_rows(200.0)
+        rows = self.stop_rows(200.0, busy_ms=700)
+        self.assertEqual([(r["event"], r["why"]) for r in rows], [("handover", ""), ("parked", ""), ("data_end", "")],
+                         rows)
+        self.assertEqual([r["after"][:2] for r in rows], [r["after"][:2] for r in plain], (rows, plain))
+        # The window across the gap (0.4 s at 0.0023 rad/s) is in the uncertainty.
+        self.assertGreater(rows[2]["after"][2], plain[2]["after"][2], (rows, plain))
+        self.assertLess(rows[2]["after"][2], plain[2]["after"][2] + 0.1, (rows, plain))
+        # A car that is moving when the datagrams are lost still ends it.
+        moving = self.stop_rows(185.0, busy_ms=700)
+        self.assertEqual([(r["event"], r["why"]) for r in moving], [("handover", ""), ("broke", "stop_yaw_break")],
+                         moving)
 
     def test_no_handover_before_the_first_heading(self):
         rows = self.stop_rows(12.0)

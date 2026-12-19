@@ -18,6 +18,11 @@ enum ReceiveFault {
     RECEIVE_FUTURE, RECEIVE_STALE, RECEIVE_SOURCE_CHANGED, RECEIVE_SEQUENCE
 };
 const char* receive_fault_name(ReceiveFault);
+// The rejection says only that datagrams of the same stream were lost in
+// transit (a sequence gap: the producer's nonblocking send dropped them at a
+// full queue, or one waited past the late-arrival limit), not that a record
+// was bad or the source changed (G3AfterStop::rejected).
+inline bool receive_lost(ReceiveFault r) { return r==RECEIVE_SEQUENCE || r==RECEIVE_STALE; }
 struct ReceiveDiagnostic {
     ReceiveFault reason;
     uint64_t checked_ns;

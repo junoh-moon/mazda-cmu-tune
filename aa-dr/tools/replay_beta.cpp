@@ -769,6 +769,19 @@ struct Options {
     // hold there), not as a write the product makes. Nothing is written to
     // the store; every other output is unchanged.
     uint64_t g3_stop_at;
+    // --g3-stop-busy MS (with --g3-stop-at): the worker closes the capture
+    // for MS after the stop and reads no motion datagram meanwhile
+    // (runtime.cpp: finish_capture before g3_after_stop; boot 21 of the
+    // 2026-12-19 upload: at least 574 ms). Only the post-stop watch sees the
+    // effect: the datagrams received in that time wait in the socket queue,
+    // which holds 11 (net.unix.max_dgram_qlen 10 on the CMU,
+    // validation/SHADOW_RUNTIME_2026-09-30.md; Linux 3.0 unix_recvq_full()
+    // refuses only above that length), the producer's nonblocking send drops
+    // every later one (channel.cpp MotionSender::send_event), and the first
+    // datagram after the close is rejected as a sequence discontinuity
+    // (MotionCursor::check). At most 2000 ms (beyond, the queued ones would
+    // be stale too).
+    uint64_t g3_stop_busy_ns;
     std::vector<double> t0s, durations;
     double sweep_from, sweep_to, sweep_step;
     bool sweep, check, real_only;
@@ -1048,6 +1061,21 @@ N::G3Motion g3_after_from;  // the pipeline's motion at the handover
 double g3_after_deg;        // the heading handed over
 double g3_after_zero, g3_after_fix;   // stand_zero(): the newest standstill's reading minus the zero (counts), the corrections so far (deg)
 bool g3_after_forced;       // the tracker's S record was on disk at the stop (see --g3-stop-at)
+uint64_t g3_after_stop_ns;  // the replayed stop (--g3-stop-busy)
+unsigned g3_busy_queued, g3_busy_dropped;   // --g3-stop-busy: datagrams queued and dropped while busy
+bool g3_busy_rejected;      // --g3-stop-busy: the first datagram after the close was rejected
+// --g3-stop-busy: what becomes of a recorded datagram received at t while
+// the worker closes the capture: 0 read (in time or from the queue), 1
+// dropped by the producer, 2 rejected by the receiver.
+int g3_busy_fate(uint64_t t) {
+    if (!opt.g3_stop_busy_ns || t <= g3_after_stop_ns) return 0;
+    if (t <= g3_after_stop_ns + opt.g3_stop_busy_ns) {
+        if (g3_busy_queued < 11) { ++g3_busy_queued; return 0; }
+        ++g3_busy_dropped; return 1;
+    }
+    if (g3_busy_dropped && !g3_busy_rejected) { g3_busy_rejected = true; return 2; }
+    return 0;
+}
 std::string g3_stop_row(const char* event, uint64_t now, const R::G3StopHeading& t, const N::G3Motion& m) {
     const R::G3StopHeading& a = g3_after.h;
     char line[400];
@@ -1078,7 +1106,7 @@ void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
         g3_after.start(now, g3_watch.kmh_per_count, g3_watch.zero_kmh, &g3_watch, now);
         g3_after.follow(t, g3_watch);
         g3_after_state = g3_after.h.on ? 1 : 2;
-        g3_after_from = sample.motion; g3_after_deg = t.deg;
+        g3_after_from = sample.motion; g3_after_deg = t.deg; g3_after_stop_ns = now;
         event = g3_after.h.on ? "handover" : "refused";
     } else if (g3_after.check(now)) { event = "broke"; g3_after_state = 2; }
     else if (g3_after.departed()) { event = "left"; g3_after.h.parked = false; }   // g3_after_stop_io
@@ -1266,10 +1294,13 @@ void worker_turn(uint64_t now) {
             if (motion_gap.reject(r.rejected_decoded, r.rejected_reason, r.rejected, &missing, &span))
                 nav.reset_keep_reverse(c);
             else nav.reset(c);
-            // runtime.cpp drain_motion: a rejected message.
+            // runtime.cpp drain_motion: a rejected message (g3_after_stop:
+            // whether it only says that datagrams were lost).
             g3_watch.fault();
-            if (g3_after_state == 1) g3_after.fault();
+            if (g3_after_state == 1) g3_after.rejected(r.rejected_decoded && N::receive_lost(r.rejected_reason));
         } else {
+            const int busy = g3_after_state == 1 ? g3_busy_fate(r.event.received_ns) : 0;
+            if (busy == 2) g3_after.rejected(N::receive_lost(N::RECEIVE_SEQUENCE));
             uint64_t missing = 0, span = 0;
             if (motion_gap.accept(r.event, &missing, &span) == R::MotionGapTracker::TOO_LARGE)
                 nav.exclude_reverse(N::LATCH_CLEAR_INPUT_GAP);
@@ -1277,7 +1308,7 @@ void worker_turn(uint64_t now) {
             if (g3_watch.active)
                 g3_watch.raw(g3_journal,r.event,nav.beta_profile_in_use().yaw_zero,
                              nav.yaw_rad_per_count(),opt.park_heading);
-            if (g3_after_state == 1) {   // runtime.cpp g3_after_stop
+            if (g3_after_state == 1 && !busy) {   // runtime.cpp g3_after_stop
                 if (r.event.kind == N::WHEELS) g3_after.wheel(r.event.received_ns, r.event.raw);
                 g3_after.turn(r.event);
             }
@@ -1901,7 +1932,7 @@ void usage() {
         "                   [--journal FILE] [--self-test-corrupt payload|accuracy|mode]\n"
         "                   [--g3 off|on|slow] [--g3-store DIR] [--g3-out FILE]\n"
         "                   [--g3-send off|on] [--g3-send-out FILE] [--g3-rt S] [--g3-garage off|on]\n"
-        "                   [--g3-stop-at NS]\n"
+        "                   [--g3-stop-at NS] [--g3-stop-busy MS]\n"
         "                   [--writer-lag-ms N]\n"
         "                   [--stopped-accuracy-m A] [--stopped-honest-max-m H] [--crawl-speed-mps V]\n"
         "                   [--assume-forward on|off] [--seed-report] [--reverse-fence feed|runtime]\n"
@@ -2292,7 +2323,7 @@ int main(int argc, char** argv) {
     opt.truth_gap_ns = 3000000000ULL; opt.course_min_kmh = 15; opt.coverage_min = 0.95;
     opt.poll_hdop = 1.0; opt.position_source = "auto";
     opt.engagement = "continuous";
-    opt.g3 = "off"; opt.g3_send = false; opt.g3_rt = 0; opt.g3_stop_at = 0; opt.g3_garage = false; opt.writer_lag_ns = 0;
+    opt.g3 = "off"; opt.g3_send = false; opt.g3_rt = 0; opt.g3_stop_at = 0; opt.g3_stop_busy_ns = 0; opt.g3_garage = false; opt.writer_lag_ns = 0;
     opt.assume_forward = true; opt.seed_report = false; opt.reverse_fence = false; opt.motion_fence = false;
     opt.acc_cap_off = false;
     opt.low_gyro = true;
@@ -2371,6 +2402,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--g3-rt" && more) opt.g3_rt = strtoull(argv[++i], 0, 10);
         else if (a == "--g3-stop-at" && more) opt.g3_stop_at = strtoull(argv[++i], 0, 10);
+        else if (a == "--g3-stop-busy" && more) {
+            const double v = atof(argv[++i]);
+            if (!(v > 0 && v <= 2000)) { usage(); return 2; }
+            opt.g3_stop_busy_ns = uint64_t(llround(v * 1e6));
+        }
         else if (a == "--writer-lag-ms" && more) {
             const double v = atof(argv[++i]);
             if (!(v >= 0 && v <= 60000)) { usage(); return 2; }

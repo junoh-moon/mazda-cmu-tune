@@ -2404,7 +2404,7 @@ struct G3AfterStop {
     double off_m;               // watch distance at the first moving wheel event after the yaw stream ended in a standstill (<0: none)
     double turned_s;            // seconds integrated since the handover or the last S record
     double still_sum;unsigned still_n;   // yaw samples of the current standstill (stand_zero)
-    G3AfterStop() { h=G3StopHeading();broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=park_deg=0;off_m=-1;turned_s=still_sum=0;still_n=0;first=false;seed_ns=0;seed_mps=0;why[0]=0; }
+    G3AfterStop() { h=G3StopHeading();broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=park_deg=0;off_m=-1;turned_s=still_sum=0;still_n=0;first=false;seed_ns=0;seed_mps=0;why[0]=0;gap=false; }
     // After start(). from: the tracker's handover; boot: the worker's raw
     // watch, whose kept events newer than the handover are integrated first.
     // Without the yaw event the handover ends at (rejected message, more
@@ -2422,7 +2422,7 @@ struct G3AfterStop {
     // the S record, so nothing received before the decision is left out.
     void follow(const G3StopHeading& from,const G3TokenWatch& boot) {
         h=from;broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;
-        turned_s=still_sum=0;still_n=0;off_m=-1;
+        turned_s=still_sum=0;still_n=0;off_m=-1;gap=false;
         if(h.parked && from.watch_m-boot.ref_m>h.moved_m)h.moved_m=from.watch_m-boot.ref_m;
         park_m=watch.distance_m-(h.parked?h.moved_m:0);park_deg=h.deg-(h.parked?h.turned_deg:0);
         if(boot.distance_m>from.watch_m)watch.distance_m+=boot.distance_m-from.watch_m;
@@ -2449,6 +2449,28 @@ struct G3AfterStop {
         return t>e.received_ns?0:t;
     }
     void fault() { if(h.on && !broke)broke="yaw_break"; }
+    // A message the receiver rejected (runtime.cpp g3_after_stop). sequence:
+    // a sequence gap (RECEIVE_SEQUENCE), i.e. datagrams were lost. The
+    // worker reads nothing while it closes the capture (at least 574 ms in
+    // boot 21 of the 2026-12-19 upload), the socket queue holds 11
+    // datagrams, and the producer drops the rest: a parked car loses a few
+    // wheel and yaw events right at the stop. While all four wheels have
+    // stood at exactly zero since before the newest yaw event, such a gap
+    // ends nothing yet (gap): until the first yaw window after it, every
+    // wheel event must be exactly zero and at most G3_SPEED_GAP_MAX_NS after
+    // the one before (else yaw_break: a car that stands at both ends of
+    // 0.5 s cannot have turned the 2 degree departure angle), that yaw window
+    // is integrated as a moving one across the gap, so what the yaw stream
+    // may have missed is in the heading and its uncertainty, and no
+    // standstill record is due before it (park_due). dropped: the rejected
+    // datagram itself when decoded (measured data, only out of sequence).
+    // Anything else rejected ends the observation as before.
+    void rejected(bool sequence,const navigation::RawEvent* dropped=0) {
+        if(!sequence || !zero_ns || zero_ns>yaw_ns) { fault();return; }
+        gap=true;
+        if(dropped)turn(*dropped);
+    }
+    bool gap;                   // lost datagrams while standing; cleared by the first yaw window after them
     // Every raw WHEELS and YAW event after the handover, in receipt order.
     void turn(const navigation::RawEvent& e) {
         if(!h.on || broke || (e.kind!=navigation::WHEELS && e.kind!=navigation::YAW))return;
@@ -2465,6 +2487,13 @@ struct G3AfterStop {
                 if(fabs(w)<1e-9*watch.kmh_per_count)continue;
                 if(e.raw[i]>40000 || !(w>0)) { broke="wheel_bad";return; }
                 zero=false;
+            }
+            // After lost datagrams (rejected): the standstill run goes on
+            // across the gap.
+            if(gap) {
+                if(!zero || t-wheel_ns>navigation::G3_SPEED_GAP_MAX_NS) { fault();return; }
+                wheel_ns=t;
+                return;
             }
             if(!zero) {
                 if(zero_ns && zero_ns<=yaw_ns && t>yaw_ns && t-yaw_ns>navigation::G3_YAW_HOLE_NS &&
@@ -2483,8 +2512,13 @@ struct G3AfterStop {
         const unsigned mean=e.count?unsigned(e.raw[0])/e.count:0;
         const bool good=e.count && e.count<=255 && uint32_t(e.raw[0])+65536U>uint32_t(e.count)*4095U &&
             mean<4094 && mean!=0;
-        if(!standing) {
-            if(!good || t-yaw_ns>navigation::G3_YAW_HOLE_NS) { fault();return; }
+        // The first yaw window after lost datagrams spans the gap (at most
+        // the wheel watch's blind gap): integrated as a moving window
+        // whatever the wheels say.
+        const bool spans=gap;
+        gap=false;
+        if(!standing || spans) {
+            if(!good || t-yaw_ns>(spans?navigation::G3_BOOT_GAP_MAX_NS:navigation::G3_YAW_HOLE_NS)) { fault();return; }
             const double rate=(double(e.raw[0])/double(e.count)-h.zero)*h.scale,dt=double(t-yaw_ns)/1e9;
             h.deg=g3_wrap360(h.deg+rate*dt*180.0/G3_PI);
             h.unc+=(h.time_rad_s+G3_GARAGE_ROTATION_PER_RAD*fabs(rate))*dt*180.0/G3_PI;
@@ -2527,7 +2561,7 @@ struct G3AfterStop {
     // record waits for them and the departure mark stays until then.
     bool park_due(uint64_t now) const {
         // yaw_ns>=zero_ns: the yaw stream covered the movement up to this stop.
-        return h.on && !broke && !h.parked && zero_ns && wheel_ns-zero_ns>=G3_GARAGE_PARKED_NS &&
+        return h.on && !broke && !h.parked && !gap && zero_ns && wheel_ns-zero_ns>=G3_GARAGE_PARKED_NS &&
             yaw_ns>=zero_ns && now>=watch.last_ns && now-watch.last_ns<=navigation::G3_WHEEL_GAP_NS &&
             (!(turned_s>0) || still_n>=G3_STOP_ZERO_MIN_SAMPLES);
     }

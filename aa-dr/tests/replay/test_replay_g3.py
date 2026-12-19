@@ -239,6 +239,32 @@ class G3IgnitionOffReplay(unittest.TestCase):
             self.assertEqual([r for r in rows if r["kind"] == "g3_store" and r["event"] == "written"], [])
 
 
+def reject_wheel(trip, at_s, kmh):
+    """The wheel datagram received at at_s (on the fixture's 10 Hz grid)
+    becomes a recorded sequence rejection carrying kmh, in the rows the worker
+    journals (runtime.cpp format_motion_rejected, shadow_input_reset)."""
+    path = os.path.join(trip, "trace.0.jsonl")
+    with open(path) as f:
+        rows = [json.loads(line) for line in f]
+    t_ns, hit = int(round(at_s * 1e9)), None
+    for row in rows:
+        if row.get("kind") == "motion_batch":
+            for e in row["events"]:
+                if e[0] == 1 and e[2] == t_ns:
+                    hit = e
+            row["events"] = [e for e in row["events"] if e is not hit]
+    assert hit, at_s
+    rejected = {"kind": "motion_rejected", "schema": 1, "domain": "model", "assist_ready": False,
+                "producer_time_status": "unknown", "authenticated_decoded": True,
+                "reason": "sequence_discontinuity", "checked_ns": t_ns, "sender_pid": 2, "sender_uid": 0,
+                "sensor": 1, "epoch": 77, "receive_seq": hit[1], "received_ns": t_ns, "source_mono_ms": 0,
+                "raw": base.wheel_raws(kmh, 0.0), "count": 0, "reverse": 0}
+    reset = {"kind": "shadow_input_reset", "mono_ns": t_ns, "reason": "sequence_discontinuity"}
+    with open(path, "w") as f:
+        for row in rows + [rejected, reset]:
+            f.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
 @unittest.skipUnless(os.path.exists(base.TOOL), "build/replay_beta missing")
 class G3CaptureStopReplay(unittest.TestCase):
     """Heading continuation after a capture stop
@@ -246,13 +272,17 @@ class G3CaptureStopReplay(unittest.TestCase):
     --g3-stop-at hands the tracker's heading to the post-stop watch, and the
     replay's pipeline and tracker run on as the reference."""
 
-    def stop_rows(self, at_s, yaw_end=None, yaw_offset=0.0, gear=True):
+    def stop_rows(self, at_s, yaw_end=None, yaw_offset=0.0, gear=True, busy_ms=None, reject=None):
         with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
                 tempfile.TemporaryDirectory() as store:
             base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=yaw_end,
                                yaw_offset=yaw_offset, gear=gear)
-            result = replay(trip, os.path.join(out, "on"), "on", store,
-                            ["--g3-garage", "on", "--g3-stop-at", str(int(at_s * 1e9))])
+            if reject:
+                reject_wheel(trip, *reject)
+            extra = ["--g3-garage", "on", "--g3-stop-at", str(int(at_s * 1e9))]
+            if busy_ms is not None:
+                extra += ["--g3-stop-busy", str(busy_ms)]
+            result = replay(trip, os.path.join(out, "on"), "on", store, extra)
             self.assertEqual(result.returncode, 0, result.stderr)
             return [r for r in g3_rows(os.path.join(out, "on.g3.jsonl")) if r["kind"] == "g3_stop_replay"]
 
@@ -316,6 +346,45 @@ class G3CaptureStopReplay(unittest.TestCase):
         # replay's "parked" row is marked as the computation experiment it is.
         rows = self.stop_rows(200.0)
         self.assertEqual([(r["event"], r["forced"]) for r in rows[:2]], [("handover", 1), ("parked", 1)], rows)
+
+    def test_datagrams_lost_while_the_capture_closes_on_a_parked_car(self):
+        # Boot 21 of the 2026-12-19 upload: SAVE LOGS on a parked car, the
+        # worker read nothing for at least 574 ms while it closed the
+        # capture, the motion socket queue (11 datagrams) overflowed and the
+        # first datagram after the close was rejected as a sequence gap.
+        # Here the stop at 200 s (standing since 190 s, 10 Hz wheel and yaw
+        # pairs as on the car) and 700 ms without reading: 11 datagrams wait,
+        # 3 are dropped, the next is rejected. Before: "broke" with
+        # stop_yaw_break, and the next start refused the parked record. Now
+        # the rows are those of the same stop without the gap.
+        plain = self.stop_rows(200.0)
+        rows = self.stop_rows(200.0, busy_ms=700)
+        self.assertEqual([(r["event"], r["why"]) for r in rows], [("handover", ""), ("parked", ""), ("data_end", "")],
+                         rows)
+        self.assertEqual([r["after"][:2] for r in rows], [r["after"][:2] for r in plain], (rows, plain))
+        # The yaw window across the gap (0.3 s at 0.0023 rad/s: 0.040
+        # degrees; the rows print two decimals) is in the uncertainty.
+        grown = rows[2]["after"][2] - plain[2]["after"][2]
+        self.assertLess(abs(grown - 0.04), 0.005, (rows, plain))
+        # A car that is moving when the datagrams are lost still ends it.
+        moving = self.stop_rows(185.0, busy_ms=700)
+        self.assertEqual([(r["event"], r["why"]) for r in moving], [("handover", ""), ("broke", "stop_yaw_break")],
+                         moving)
+
+    def test_a_recorded_rejection_is_read_with_its_values(self):
+        # Codex re-review P2: the worker hands the rejected datagram's own
+        # values to the watch (runtime.cpp g3_after_stop), and so does the
+        # replay. On the parked car a rejected wheel datagram reading zero is
+        # the first event of the gap and nothing ends; one reading 0.54 km/h
+        # is movement and ends the observation. Before: the replay dropped
+        # the values and both ended alike.
+        plain = self.stop_rows(200.0)
+        zero = self.stop_rows(200.0, reject=(200.503, 0.0))
+        self.assertEqual([(r["event"], r["why"], r["after"][:2]) for r in zero],
+                         [(r["event"], r["why"], r["after"][:2]) for r in plain], (zero, plain))
+        moving = self.stop_rows(200.0, reject=(200.503, 0.54))
+        self.assertEqual([(r["event"], r["why"]) for r in moving], [("handover", ""), ("broke", "stop_yaw_break")],
+                         moving)
 
     def test_no_handover_before_the_first_heading(self):
         rows = self.stop_rows(12.0)

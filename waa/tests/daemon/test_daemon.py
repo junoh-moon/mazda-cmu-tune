@@ -1590,8 +1590,9 @@ class Trial(unittest.TestCase):
         """Upload cmu-20261219-_OXH boot 0018 (wireless/daemon.log rows 10430-10442): the phone's Bluetooth link
         dropped (`wpp=DISCONNECTED` at 3,268,760 ms, then `bca ... status=6`) while its Wi-Fi session went on
         (`radio sta=1 sig=-92` at 3,315,706 ms, the minute `link` row still 8-11 kbit/s), and the CMU lost power
-        before the receiver ended the session: no `shim_ended`, `video_session` or `finish` row. Every other
-        drive of that upload ended 2.4-94 s after `wpp=DISCONNECTED`. The flash holds only what the daemon synced
+        before the receiver ended the session: no `shim_ended`, `video_session` or `finish` row. In the same
+        daemon.log the receiver's `disconnected` end came 2.4-94 s after `wpp=DISCONNECTED`, and one session
+        went on for 47 minutes after it. The flash holds only what the daemon synced
         (data_persist is relfs; vm.dirty_expire_centisecs=3000 in the same upload's vm-writeback.txt), and
         WAA_TEST_LOG_SYNC records the daemon.log length at each sync: a power cut keeps that prefix.
         1. At the PTY drop of a projected session the daemon writes the session's video summary as `video_hold`

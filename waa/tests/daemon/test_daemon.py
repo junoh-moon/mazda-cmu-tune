@@ -1586,6 +1586,55 @@ class Trial(unittest.TestCase):
         self.assertRegex(self.log(), r"vwin state=window=8 file=8 frames=30 starts=1 connected_ms=\d+ next=8 why=- "
                                      r"misses=0\n")
 
+    def test_session_summary_is_on_flash_before_the_power_cut(self):
+        """Upload cmu-20261219-_OXH boot 0018 (wireless/daemon.log rows 10430-10442): the phone's Bluetooth link
+        dropped (`wpp=DISCONNECTED` at 3,268,760 ms, then `bca ... status=6`) while its Wi-Fi session went on
+        (`radio sta=1 sig=-92` at 3,315,706 ms, the minute `link` row still 8-11 kbit/s), and the CMU lost power
+        before the receiver ended the session: no `shim_ended`, `video_session` or `finish` row. Every other
+        drive of that upload ended 2.4-94 s after `wpp=DISCONNECTED`. The flash holds only what the daemon synced
+        (data_persist is relfs; vm.dirty_expire_centisecs=3000 in the same upload's vm-writeback.txt), and
+        WAA_TEST_LOG_SYNC records the daemon.log length at each sync: a power cut keeps that prefix.
+        1. At the PTY drop of a projected session the daemon writes the session's video summary as `video_hold`
+           and syncs the log, before the session ends.
+        2. The end still writes its own `video_session` once, and its rows are synced at the end, not left to
+           the kernel's writeback (the minute sync stops with the session)."""
+        synced = self.root / "log-sync-size"
+        self.env["WAA_TEST_LOG_SYNC"] = str(synced)
+        durable = lambda: (self.state / "daemon.log").read_bytes()[:int(synced.read_text() or 0)
+                                                                  if synced.exists() else 0].decode()
+        aac = self.root / "aac"
+        aac.mkdir(mode=0o700)
+        self.env["WAA_AAC_DIR"] = str(aac)
+        self.start()
+        m, link = self.connect()
+        tcp = self.happy(link)
+        self.logged("projection_activated ")
+        self.write_video(aac, 1, 0, 1, 30)  # this session's record: played, 30 frames
+        os.close(m)  # the phone's RFCOMM goes; its Wi-Fi session stays
+        self.logged("wpp=DISCONNECTED")
+        try:
+            wait_for(lambda: " video_hold " in durable())
+        except AssertionError:
+            self.fail(f"no synced video_hold row while the session is live\n{self.log()[-3000:]}")
+        hold = durable()
+        self.assertRegex(hold, r"\n\d+ video_hold transport=wireless sid=1 ended=0 starts=1 frames=30/30 bytes=0 ")
+        self.assertNotIn("shim_ended", self.log())
+        self.assertNotIn(" finish ", self.log())
+        self.write_video(aac, 1, 0, 1, 45)  # the session goes on after the drop
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        try:
+            wait_for(lambda: " finish reason=disconnected " in durable())
+        except AssertionError:
+            self.fail(f"the end's rows are not synced\n{self.log()[-3000:]}")
+        end = durable()
+        for kind in (" shim_ended reason=disconnected ", " video_session transport=wireless sid=1 ended=0 starts=1 "
+                     "frames=45/45 ", " vwin state="):
+            self.assertIn(kind, end)
+        log = self.log()
+        self.assertEqual(log.count(" video_hold "), 1, log)
+        self.assertEqual(log.count(" video_session "), 1, log)
+
     def test_second_incident_survives_rotation(self):
         oem = self.root / "oem"
         oem.touch()

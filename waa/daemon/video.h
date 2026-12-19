@@ -17,6 +17,9 @@ struct video_count {
     long long starts; /* stock player plays (the HMI's video focus) since the begin */
 };
 void video_session_begin(void);
+/* The session's video summary (video_session's fields) as `video_hold`, when the phone's Bluetooth link drops
+   while the session goes on (main.c hangup); video_session at the end is unchanged */
+void video_hold(const char *transport);
 /* 0 and *c, or -1 when unknown (no begin, an unreadable state, a record unchanged since the begin or none at
    either end, records skipped, present then gone, an open record with pub=edges, an open play-only record whose
    play was published less than 5 s before) */

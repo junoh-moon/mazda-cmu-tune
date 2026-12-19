@@ -46,6 +46,7 @@ static struct {
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
     int btstart_seen, cutoff_query_used, wired_seen;
+    int hold_summary; /* hangup: this projected session's video_hold row is written (cleared by finish) */
     int64_t fallback_due, signal_query_after, ap_facts_at, arm_ack_ms;
     unsigned long long ap_generation;
     unsigned offer_device, dial_id, offer_dial;
@@ -469,6 +470,10 @@ static void finish(const char *reason, int failed)
                            reason, d.record.failures, d.record.stopped, d.suppressed, d.signals,
                            d.record.signal_seen, counts, offered ? d.offer_dial : d.dial_id, stages);
         log_final(reason, written); /* storage.c: the outcome and the loss counts are never both lost */
+        /* A projected session's end rows reach flash now: the minute sync stops with the session, and the
+           kernel's writeback leaves them 30 s or more in RAM (vm.dirty_expire_centisecs=3000 on the car). */
+        if (d.active && log_sync())
+            note("end_log_sync_failed errno=%d", errno);
     } else {
         d.lapses++;
         if (wpp_now_ms() >= d.next_lapse) {
@@ -490,7 +495,7 @@ static void finish(const char *reason, int failed)
     else
         snapshot_soon(reason);
     rt.snap1 = wpp_now_ms();
-    d.active = d.joined = 0;
+    d.active = d.joined = d.hold_summary = 0;
     d.fallback_due = 0;
     d.starting = d.connected_at = d.activation_due = 0;
     if (d.hu.ap_ready) {
@@ -565,6 +570,15 @@ static void hangup(void)
     if (d.phase == OFFERED) {
         receiver_tick(); /* Accept and BCA disconnect can be ready in the same poll. */
         if (d.phase == OFFERED && (d.starting || d.connected_at || d.joined || d.creds_written)) {
+            /* The phone's Bluetooth went while its Wi-Fi session goes on, and a power cut can come before the
+               receiver ends it (upload cmu-20261219-_OXH boot 0018: 47 s later, no end rows): the session's
+               video summary now, on flash at once. Once a session; the end writes its own rows as before. */
+            if (d.active && !d.hold_summary) {
+                d.hold_summary = 1;
+                video_hold("wireless");
+                if (log_sync())
+                    note("hold_log_sync_failed errno=%d", errno);
+            }
             d.hold_only = 1;
             return;
         }

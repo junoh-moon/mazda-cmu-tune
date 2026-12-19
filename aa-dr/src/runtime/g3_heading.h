@@ -2457,12 +2457,21 @@ struct G3AfterStop {
     // car loses a few wheel and yaw events right at the stop. While all four
     // wheels have stood at exactly zero since before the newest yaw event,
     // such a gap ends nothing yet: the first wheel event after it must still
-    // be exactly zero (else yaw_break), and the yaw window across the gap is
-    // integrated as a moving one (turn()), so what the yaw stream may have
-    // missed there is in the heading and its uncertainty. Anything else
-    // rejected ends the observation as before.
-    void rejected(bool lost) {
-        if(lost && h.on && !broke && zero_ns && zero_ns<=yaw_ns) { gap_wheel=gap_yaw=true;return; }
+    // be exactly zero and at most G3_SPEED_GAP_MAX_NS after the wheel event
+    // before it (else yaw_break: a car that stands at both ends of 0.5 s
+    // cannot have turned the 2 degree departure angle), and the yaw window
+    // across the gap is integrated as a moving one (turn()), so what the yaw
+    // stream may have missed there is in the heading and its uncertainty.
+    // No standstill record is due before both have come (park_due). dropped:
+    // the rejected datagram itself when it was decoded (it is measured data,
+    // only out of sequence): it is that first event. Anything else rejected
+    // ends the observation as before.
+    void rejected(bool lost,const navigation::RawEvent* dropped=0) {
+        if(lost && h.on && !broke && zero_ns && zero_ns<=yaw_ns) {
+            gap_wheel=gap_yaw=true;
+            if(dropped)turn(*dropped);
+            return;
+        }
         fault();
     }
     bool gap_wheel, gap_yaw;    // lost datagrams while standing: the first wheel / yaw event after them is pending
@@ -2487,7 +2496,7 @@ struct G3AfterStop {
             // exactly zero, the standstill run goes on across the gap.
             if(gap_wheel) {
                 gap_wheel=false;
-                if(!zero) { fault();return; }
+                if(!zero || t-wheel_ns>navigation::G3_SPEED_GAP_MAX_NS) { fault();return; }
                 wheel_ns=t;
                 return;
             }
@@ -2557,7 +2566,7 @@ struct G3AfterStop {
     // record waits for them and the departure mark stays until then.
     bool park_due(uint64_t now) const {
         // yaw_ns>=zero_ns: the yaw stream covered the movement up to this stop.
-        return h.on && !broke && !h.parked && zero_ns && wheel_ns-zero_ns>=G3_GARAGE_PARKED_NS &&
+        return h.on && !broke && !h.parked && !gap_wheel && !gap_yaw && zero_ns && wheel_ns-zero_ns>=G3_GARAGE_PARKED_NS &&
             yaw_ns>=zero_ns && now>=watch.last_ns && now-watch.last_ns<=navigation::G3_WHEEL_GAP_NS &&
             (!(turned_s>0) || still_n>=G3_STOP_ZERO_MIN_SAMPLES);
     }

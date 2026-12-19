@@ -334,9 +334,10 @@ class G3CaptureStopReplay(unittest.TestCase):
         self.assertEqual([(r["event"], r["why"]) for r in rows], [("handover", ""), ("parked", ""), ("data_end", "")],
                          rows)
         self.assertEqual([r["after"][:2] for r in rows], [r["after"][:2] for r in plain], (rows, plain))
-        # The window across the gap (0.4 s at 0.0023 rad/s) is in the uncertainty.
-        self.assertGreater(rows[2]["after"][2], plain[2]["after"][2], (rows, plain))
-        self.assertLess(rows[2]["after"][2], plain[2]["after"][2] + 0.1, (rows, plain))
+        # The yaw window across the gap (0.3 s at 0.0023 rad/s: 0.040
+        # degrees; the rows print two decimals) is in the uncertainty.
+        grown = rows[2]["after"][2] - plain[2]["after"][2]
+        self.assertTrue(0.025 < grown < 0.055, (rows, plain))
         # A car that is moving when the datagrams are lost still ends it.
         moving = self.stop_rows(185.0, busy_ms=700)
         self.assertEqual([(r["event"], r["why"]) for r in moving], [("handover", ""), ("broke", "stop_yaw_break")],

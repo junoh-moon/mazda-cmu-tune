@@ -1130,7 +1130,7 @@ void g3_after_stop(Receiver& motion,mx5::runtime::G3Tracker& g3,const char* root
       N::RawEvent e=N::RawEvent();N::ReceiveDiagnostic d=N::ReceiveDiagnostic();
       const N::ReceiveResult r=motion.receive(&e,&d);
       if(r==N::CHANNEL_EMPTY)break;
-      if(r==N::CHANNEL_FAULT)watch.rejected(N::receive_lost(d.reason));
+      if(r==N::CHANNEL_FAULT)watch.rejected(N::receive_lost(d.reason),d.authenticated_decoded?&d.rejected:0);
       if(r!=N::CHANNEL_EVENT)continue;
       if(e.kind==N::WHEELS)watch.wheel(e.received_ns,e.raw);
       watch.turn(e);

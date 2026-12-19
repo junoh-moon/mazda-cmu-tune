@@ -1297,10 +1297,18 @@ void worker_turn(uint64_t now) {
             // runtime.cpp drain_motion: a rejected message (g3_after_stop:
             // whether it only says that datagrams were lost).
             g3_watch.fault();
-            if (g3_after_state == 1) g3_after.rejected(r.rejected_decoded && N::receive_lost(r.rejected_reason));
+            // A recorded rejected datagram took a queue slot like any other
+            // (--g3-stop-busy); its row keeps no values, so no payload.
+            if (g3_after_state == 1) {
+                const int busy = g3_busy_fate(r.rejected_decoded && r.rejected.received_ns ? r.rejected.received_ns : r.t);
+                if (busy == 2) g3_after.rejected(false);
+                else if (!busy) g3_after.rejected(r.rejected_decoded && N::receive_lost(r.rejected_reason));
+            }
         } else {
             const int busy = g3_after_state == 1 ? g3_busy_fate(r.event.received_ns) : 0;
-            if (busy == 2) g3_after.rejected(N::receive_lost(N::RECEIVE_SEQUENCE));
+            // The receiver decodes the rejected datagram (MotionCursor::check
+            // only refused its sequence number): runtime.cpp passes it on.
+            if (busy == 2) g3_after.rejected(N::receive_lost(N::RECEIVE_SEQUENCE), &r.event);
             uint64_t missing = 0, span = 0;
             if (motion_gap.accept(r.event, &missing, &span) == R::MotionGapTracker::TOO_LARGE)
                 nav.exclude_reverse(N::LATCH_CLEAR_INPUT_GAP);

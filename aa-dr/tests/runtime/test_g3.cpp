@@ -3373,7 +3373,14 @@ static void after_save_logs() {
     //    kind 3: the first yaw window after the gap reads 20 deg/s: 8 degrees
     //            over the 0.4 s window, the departure mark, then the new S.
     //    kind 4: a gap over 2 s: the wheel watch's blind gap, as before.
-    for(int kind=0;kind<5;++kind) {
+    //    kind 5: 0.7 s between the wheel events around the gap (over
+    //            G3_SPEED_GAP_MAX_NS): stop_yaw_break (Codex review P1:
+    //            a short parking move inside a 1.9 s gap kept the old S).
+    //    kind 6: the rejected datagram itself is a moving wheel event
+    //            (0.54 km/h) and the next one is zero again: stop_yaw_break
+    //            (Codex review P1: the payload was ignored, C carried 203.81
+    //            degrees for a car at 209.71).
+    for(int kind=0;kind<7;++kind) {
       const std::string d=temp_dir();chain_boot_a(d);
       ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
       CHECK(landed(b)=="MTS");
@@ -3383,7 +3390,14 @@ static void after_save_logs() {
       const uint32_t seq=disk(d).seq;
       CHECK(!r.run(0,0,1));
       const double unc=r.w.h.unc,deg=r.w.h.deg;
-      r.wheels=r.yaw=false;CHECK(!r.run(0,0,kind==4?2.1:0.3));r.wheels=r.yaw=true;   // events lost
+      r.wheels=r.yaw=false;CHECK(!r.run(0,0,kind==4?2.1:kind==5?0.6:0.3));r.wheels=r.yaw=true;   // events lost
+      if(kind==6) {
+          r.now+=100000000ULL;
+          const navigation::RawEvent p=stop_event(navigation::WHEELS,r.now,++r.seq,0.54);
+          r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE),&p);
+          CHECK(r.turn() && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
+          chain_expect(d,"observation_ended","ended");continue;
+      }
       r.w.rejected(navigation::receive_lost(kind==2?navigation::RECEIVE_DECODE:navigation::RECEIVE_SEQUENCE));
       if(kind==2) { CHECK(r.turn() && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));continue; }
       CHECK(!r.turn());
@@ -3392,6 +3406,7 @@ static void after_save_logs() {
           chain_expect(d,"observation_ended","ended");continue;
       }
       if(kind==4) { CHECK(r.run(0,0,0.1) && token_of(d)==end_line(BOOT_B,"stop_blind_gap"));continue; }
+      if(kind==5) { CHECK(r.run(0,0,0.1) && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));continue; }
       if(kind==3) {
           CHECK(!r.run(0,20,0.1) && fabs(r.w.h.deg-deg-8.0)<0.01 && disk(d).state=='M');
           chain_expect(d,"moving_at_end","bbbbbbbb");
@@ -3421,10 +3436,32 @@ static void after_save_logs() {
       CHECK(!r.run(0,0,10));
       const G3Record rec=disk(d);
       CHECK(rec.state=='S' && rec.flags==7 && rec.heading_cdeg>=28995 && rec.heading_cdeg<=29005);
-      // Case 1 above stores 808..818 without the gap; the gap adds 0.053 degrees.
-      CHECK(rec.unc_cdeg>=812 && rec.unc_cdeg<=824);
+      // 813 without the gap (the same drive, Codex review P3); the 0.4 s
+      // window adds 0.053 degrees.
+      CHECK(rec.unc_cdeg>=817 && rec.unc_cdeg<=819);
       CHECK(token_of(d)==token_line(BOOT_B));
       ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
+    //    Codex review P2: no standstill record between the first wheel
+    //    event after the gap and the first yaw window after it. The car
+    //    stood 4.7 s before the gap; the first zero wheel event after it
+    //    completes the 5 s. Before: the S was written there with the
+    //    heading before the gap, and the 1.2 degrees the yaw window then
+    //    read (3 deg/s over 0.4 s, below the 2 degree departure) were never
+    //    stored. Now the S waits and holds them.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,9,10) && !r.run(0,0,4.7) && disk(d).state=='M');
+      r.wheels=r.yaw=false;CHECK(!r.run(0,0,0.3));r.wheels=r.yaw=true;
+      r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE));
+      r.now+=100000000ULL;
+      const navigation::RawEvent w=stop_event(navigation::WHEELS,r.now,++r.seq,0);r.w.wheel(r.now,w.raw);r.w.turn(w);
+      CHECK(!r.turn() && disk(d).state=='M');
+      r.w.turn(stop_event(navigation::YAW,r.now,++r.seq,3));
+      CHECK(!r.turn() && !r.run(0,0,4));
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.heading_cdeg>=29115 && rec.heading_cdeg<=29125); }
     //    Review P2 (yaw loss): parked with its S on disk, the yaw stream
     //    stops and never comes back, then the car rolls on. Before: the S
     //    stayed and the next start carried it, whatever the car turned. Now

@@ -79,6 +79,7 @@ struct Raw {
     bool rejected_decoded;
     N::ReceiveFault rejected_reason;
     N::RawEvent rejected;
+    bool rejected_values;   // the row carried raw, count and source_mono_ms
 };
 struct Fix {
     uint64_t t;
@@ -600,6 +601,20 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
                 pending_rejected.rejected.epoch = ep;
                 pending_rejected.rejected.receive_seq = seq;
                 pending_rejected.rejected.received_ns = rec;
+                // The measured values (runtime.cpp format_motion_rejected):
+                // the post-stop watch reads them (G3AfterStop::rejected).
+                int64_t src = 0;
+                uint64_t count = 0;
+                unsigned v[4];
+                const size_t raw = l.find("\"raw\":[");
+                if (i64_field(l, "source_mono_ms", &src) && u64_field(l, "count", &count) &&
+                    raw != std::string::npos &&
+                    sscanf(l.c_str() + raw + 7, "%u,%u,%u,%u", &v[0], &v[1], &v[2], &v[3]) == 4) {
+                    pending_rejected.rejected.source_mono_ms = src;
+                    pending_rejected.rejected.count = uint16_t(count);
+                    for (unsigned i = 0; i < 4; ++i) pending_rejected.rejected.raw[i] = uint16_t(v[i]);
+                    pending_rejected.rejected_values = true;
+                }
             }
         } else if (k == "shadow_bus" || k == "shadow_session") {
             Boundary b = Boundary();
@@ -1298,12 +1313,14 @@ void worker_turn(uint64_t now) {
             // whether it only says that datagrams were lost).
             g3_watch.fault();
             // A recorded rejected datagram took a queue slot like any other
-            // (--g3-stop-busy); its row keeps no values, so no payload.
-            if (g3_after_state == 1) {
-                const int busy = g3_busy_fate(r.rejected_decoded && r.rejected.received_ns ? r.rejected.received_ns : r.t);
-                if (busy == 2) g3_after.rejected(false);
-                else if (!busy) g3_after.rejected(r.rejected_decoded && N::receive_lost(r.rejected_reason));
-            }
+            // (--g3-stop-busy); unless dropped there, the watch gets it with
+            // its values as runtime.cpp passes d.rejected (a first datagram
+            // after the close keeps its recorded reason: the receiver checks
+            // it before the sequence).
+            if (g3_after_state == 1 &&
+                g3_busy_fate(r.rejected_decoded && r.rejected.received_ns ? r.rejected.received_ns : r.t) != 1)
+                g3_after.rejected(r.rejected_decoded && N::receive_lost(r.rejected_reason),
+                                  r.rejected_decoded && r.rejected_values ? &r.rejected : 0);
         } else {
             const int busy = g3_after_state == 1 ? g3_busy_fate(r.event.received_ns) : 0;
             // The receiver decodes the rejected datagram (MotionCursor::check

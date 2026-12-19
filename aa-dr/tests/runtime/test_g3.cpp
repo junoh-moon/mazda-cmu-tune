@@ -3376,11 +3376,15 @@ static void after_save_logs() {
     //    kind 5: 0.7 s between the wheel events around the gap (over
     //            G3_SPEED_GAP_MAX_NS): stop_yaw_break (Codex review P1:
     //            a short parking move inside a 1.9 s gap kept the old S).
+    //    kind 7: the rejected datagram is a zero wheel event, then the yaw
+    //            stream pauses and the car rolls 0.2 m: stop_yaw_break
+    //            (Codex re-review P1: the ignition-off allowance let it roll
+    //            and the returning yaw rate was spread over the whole gap).
     //    kind 6: the rejected datagram itself is a moving wheel event
     //            (0.54 km/h) and the next one is zero again: stop_yaw_break
     //            (Codex review P1: the payload was ignored, C carried 203.81
     //            degrees for a car at 209.71).
-    for(int kind=0;kind<7;++kind) {
+    for(int kind=0;kind<8;++kind) {
       const std::string d=temp_dir();chain_boot_a(d);
       ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
       CHECK(landed(b)=="MTS");
@@ -3391,9 +3395,16 @@ static void after_save_logs() {
       CHECK(!r.run(0,0,1));
       const double unc=r.w.h.unc,deg=r.w.h.deg;
       r.wheels=r.yaw=false;CHECK(!r.run(0,0,kind==4?2.1:kind==5?0.6:0.3));r.wheels=r.yaw=true;   // events lost
-      if(kind==6) {
+      if(kind==6 || kind==7) {
           r.now+=100000000ULL;
-          const navigation::RawEvent p=stop_event(navigation::WHEELS,r.now,++r.seq,0.54);
+          const navigation::RawEvent p=stop_event(navigation::WHEELS,r.now,++r.seq,kind==6?0.54:0);
+          if(kind==7) {
+              r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE),&p);
+              CHECK(!r.turn());
+              r.yaw=false;
+              CHECK(r.run(3.6,0,0.2) && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
+              chain_expect(d,"observation_ended","ended");continue;
+          }
           r.w.rejected(navigation::receive_lost(navigation::RECEIVE_SEQUENCE),&p);
           CHECK(r.turn() && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
           chain_expect(d,"observation_ended","ended");continue;
@@ -3438,7 +3449,7 @@ static void after_save_logs() {
       CHECK(rec.state=='S' && rec.flags==7 && rec.heading_cdeg>=28995 && rec.heading_cdeg<=29005);
       // 813 without the gap (the same drive, Codex review P3); the 0.4 s
       // window adds 0.053 degrees.
-      CHECK(rec.unc_cdeg>=817 && rec.unc_cdeg<=819);
+      CHECK(rec.unc_cdeg==818);
       CHECK(token_of(d)==token_line(BOOT_B));
       ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
     //    Codex review P2: no standstill record between the first wheel

@@ -2462,7 +2462,8 @@ struct G3AfterStop {
     // cannot have turned the 2 degree departure angle), and the yaw window
     // across the gap is integrated as a moving one (turn()), so what the yaw
     // stream may have missed there is in the heading and its uncertainty.
-    // No standstill record is due before both have come (park_due). dropped:
+    // Every wheel event until that yaw window must be exactly zero, and no
+    // standstill record is due before both have come (park_due). dropped:
     // the rejected datagram itself when it was decoded (it is measured data,
     // only out of sequence): it is that first event. Anything else rejected
     // ends the observation as before.
@@ -2494,6 +2495,10 @@ struct G3AfterStop {
             }
             // The first wheel event after lost datagrams (rejected): still
             // exactly zero, the standstill run goes on across the gap.
+            // Until the first yaw window after the gap has come, the car must
+            // keep standing (else the ignition-off allowance below could
+            // let it roll with the gap's turn unknown).
+            if(gap_yaw && !zero) { fault();return; }
             if(gap_wheel) {
                 gap_wheel=false;
                 if(!zero || t-wheel_ns>navigation::G3_SPEED_GAP_MAX_NS) { fault();return; }

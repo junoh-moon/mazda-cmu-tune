@@ -1423,7 +1423,12 @@ waa_exit_snapshot() {
 # daemon-side failed=storage_open or failed=snapshot_start, or another launch reason) is an
 # earlier boot's. With no record of this boot, this boot's declined receipt (start_waa.sh
 # current_receipt exits before it writes anything) proves the line an earlier boot's; without
-# that, which boot wrote it cannot be told.
+# that, which boot wrote it cannot be told. An earlier boot's line is not logged at all once this
+# boot launched its daemon (the record says `launching`, with or without a daemon-side failed=):
+# the status line then describes this start, and the same line came back at every reading for
+# two weeks (boot 109's sm_argv, cmu-20261208-qr05 to cmu-20261219-_OXH). The file stays as it is
+# for SAVE LOGS (aa-dr/packaging/waa_export.sh); there decision-startup.txt names only the latest
+# attempt's boot, so a `launching` record there says the line is not that boot's, not whose it is.
 waa_refusal_line() {
     case "$2" in
         "wireless configuration selected but the daemon was not started: "*)
@@ -1439,7 +1444,8 @@ waa_refusal_line() {
                 fi
                 log_line "wireless: $1 (boot unknown) $2"; return
             else
-                log_line "wireless: $1 (an earlier boot) $2"; return
+                case "$W_START" in failed=launch_*) log_line "wireless: $1 (an earlier boot) $2";; esac
+                return
             fi;;
     esac
     log_line "wireless: $1 $2"

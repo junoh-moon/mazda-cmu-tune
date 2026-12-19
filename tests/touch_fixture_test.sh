@@ -1866,16 +1866,21 @@ printf 'wireless configuration selected but the daemon was not started: sm_argv\
 check 'this start, the launcher refused the daemon: launch.log shown as this start' 'wlog "wireless: launch.log wireless configuration selected but the daemon was not started: sm_argv"'
 rm -f "$WD/state" "$WD/launch.log"
 # and the stale copy of the same line once this boot's daemon launched (car boots 110 and 111 showed
-# boot 109's sm_argv line while their daemon ran): an earlier boot's record, not this start's
+# boot 109's sm_argv line while their daemon ran; it stayed byte for byte from the 12-05 upload to
+# the 12-19 one and was logged at every reading, cmu-20261219-_OXH cmutune-touch-log.txt 73, 87,
+# 117, 357, beside decision-startup.txt "launching"): not this start's, and not logged again at
+# every reading. The file itself stays for SAVE LOGS (aa-dr/packaging/waa_export.sh); the guard's
+# spare file is read the same way.
 wreset; waa_stick; prepared; : > "$G/waa-on"
 printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
 echo 'THIS=yes:ok' > "$F/gs"; printf 'boot=%s launching\n' "$BOOT" > "$G/waa-startup"
 mkdir -p "$WD"; printf 'wireless configuration selected but the daemon was not started: sm_argv\n' > "$WD/launch.log"
+printf 'wireless configuration selected but the daemon was not started: state_directory\n' > "$G/waa-launch-refusal"
 touch_run 1 0
-checkv 'stale launch.log refusal, this boot started the daemon: an earlier boot record, not this start (car boot 109 on 110/111)' \
-    'wlog "wireless: launch.log (an earlier boot) wireless configuration selected but the daemon was not started: sm_argv" && ! wlog "wireless: launch.log wireless configuration"' \
-    'grep "wireless: launch" "$LOG_U"'
-rm -f "$WD/launch.log"
+checkv 'stale launch.log refusal, this boot started the daemon: not logged as a status, the file kept (car boot 109 on 110/111 to 12-19)' \
+    '! wlog "wireless: launch.log" && ! wlog "wireless: refusal" && grep -q "not started: sm_argv" "$WD/launch.log" && grep -q "not started: state_directory" "$G/waa-launch-refusal"' \
+    'grep -e "wireless: launch" -e "wireless: refusal" "$LOG_U"'
+rm -f "$WD/launch.log" "$G/waa-launch-refusal"
 # each record file is read against this boot's startup record with its own reason (review of
 # 12cf9bff). A boot the guard declined (committed=no) runs the launcher for nothing (start_waa.sh
 # current_receipt exits before it writes anything), so its retained line is an earlier boot's;
@@ -1911,13 +1916,13 @@ checkv 'older fallback is distinguished from the current refusal' \
     'grep -e "wireless: launch" -e "wireless: refusal" "$LOG_U"'
 rm -f "$G/waa-launch-refusal" "$WD/launch.log"
 # after a daemon-side failure of this boot (the record keeps `launching` and says failed=) a
-# retained launch reason is an earlier boot's
+# retained launch reason is an earlier boot's: this boot launched its daemon, so it is not logged
 for f in storage_open 'snapshot_start errno=2'; do
     printf 'boot=%s launching\nfailed=%s\n' "$BOOT" "$f" > "$G/waa-startup"
     printf 'wireless configuration selected but the daemon was not started: sm_argv\n' > "$WD/launch.log"
     touch_run 1 0
-    checkv "post-exec ${f%% *} distinguishes stale sm_argv" \
-        'wlog "wireless: launch.log (an earlier boot) wireless configuration selected but the daemon was not started: sm_argv" && ! wlog "wireless: launch.log wireless configuration"' \
+    checkv "post-exec ${f%% *} does not log a stale sm_argv" \
+        '! wlog "wireless: launch.log"' \
         'grep "wireless: launch" "$LOG_U"'
 done
 rm -f "$WD/launch.log"
@@ -1957,8 +1962,8 @@ printf 'boot=%s launching\n' "$BOOT2" > "$G/waa-startup"
 echo "$BOOT2 0 0 4242 77 boot 0 0" > "$WD/state"
 printf 'wireless configuration selected but the daemon was not started: startup_record\n' > "$WD/launch.log"
 touch_run 1 0
-checkv 'next boot with the daemon running dates the retained startup_record earlier' \
-    'wlog "wireless: launch.log (an earlier boot) wireless configuration selected but the daemon was not started: startup_record" && ! wlog "wireless: launch.log wireless configuration"' \
+checkv 'next boot with the daemon running does not log the retained startup_record' \
+    '! wlog "wireless: launch.log"' \
     'grep "wireless: launch" "$LOG_U"'
 rm -f "$WD/launch.log" "$G/waa-startup" "$WD/state"
 echo "$BOOT" > "$F/proc/sys/kernel/random/boot_id"

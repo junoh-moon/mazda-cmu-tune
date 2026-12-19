@@ -1796,7 +1796,22 @@ def browser_and_report_test(exe, tmp):
         while time.monotonic() < end and f'page last {r7}' not in open(log).read():
             time.sleep(0.1)
         check(f'page last {r7}' in open(log).read(), 'page report: the last one is logged when the page leaves')
+        # an open shorter than the page's 10 s report sends no report (CmuMetersTmplt.js sends one only
+        # every FPS_REPORT_MS); its close must not log the previous open's report again (car upload of
+        # 2026-12-19: the second open's "page last" repeated the first open's report letter for letter)
+        closed = open(log).read().count('client closed')
         ws = Ws(port)
+        # a data frame comes from the main loop after it counted this page as open; closing before it can
+        # end the connection inside the handshake's history send, which never reaches the last-page branch
+        check(ws.json() is not None, 'page report: the reportless page gets a data frame before it closes')
+        ws.s.close()
+        end = time.monotonic() + 30
+        while time.monotonic() < end and open(log).read().count('client closed') <= closed:
+            time.sleep(0.1)
+        # the next connection is accepted only after the loop turn that saw the last page leave
+        ws = Ws(port)
+        n_last = open(log).read().count('page last ')
+        check(n_last == 1, f'page report: an open without a report logs no "page last" (page last lines: {n_last})')
         r8 = '{"fps":12.0,"draw_ms":40.0,"page":"TRACE","win":60,"paints":100,"paint_ms":80.0,"gfx":"direct/error:TypeError","whole":7}'
         ws.send_report(r8)
         check(logged(r8), 'page report: a fallback other than the last one logged is logged at once (a new screen)')

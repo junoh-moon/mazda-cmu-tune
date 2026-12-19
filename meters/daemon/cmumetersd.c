@@ -2845,6 +2845,7 @@ int main(int argc, char **argv)
             if (g_db_fd >= 0) { db_close("no page"); g_db_next_try = 0; }   /* idle again: no bus traffic */
             save_state_when_allowed();
             if (g_page_report[0]) logf_("page last %s", g_page_report);
+            g_page_report[0] = 0;   /* an open shorter than the 10 s report must not repeat this one */
             acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
         }
         was_open = any_open;

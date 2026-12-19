@@ -1427,7 +1427,8 @@ waa_exit_snapshot() {
 # boot launched its daemon (the record says `launching`, with or without a daemon-side failed=):
 # the status line then describes this start, and the same line came back at every reading for
 # two weeks (boot 109's sm_argv, cmu-20261208-qr05 to cmu-20261219-_OXH). The file stays as it is
-# for SAVE LOGS (aa-dr/packaging/waa_export.sh), where decision-startup.txt dates it.
+# for SAVE LOGS (aa-dr/packaging/waa_export.sh); there decision-startup.txt names only the latest
+# attempt's boot, so a `launching` record there says the line is not that boot's, not whose it is.
 waa_refusal_line() {
     case "$2" in
         "wireless configuration selected but the daemon was not started: "*)

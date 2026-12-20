@@ -1509,6 +1509,18 @@ class Trial(unittest.TestCase):
         self.logged("a2dp_idle decision=keep why=played")
         self.assertEqual(self.a2dp_drops(), [])
 
+    def test_a2dp_request_goes_before_its_decision_row(self):
+        """The decision row's flash write stalls 3 s (kernel_fixture WAA_TEST_ROW_STALL; the car's logw maxima
+        reach 1.6 s): the request is already with BCA while the row waits, so music that starts during the
+        stall cannot be cut by a decision taken before it."""
+        mark = self.root / "row-stall"
+        self.env.update(WAA_TEST_ROW_STALL="a2dp_idle decision=drop", WAA_TEST_ROW_STALL_MS="3000",
+                        WAA_TEST_ROW_STALL_MARK=str(mark))
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"], quiet=10.5)
+        wait_for(mark.exists)
+        self.assertEqual(self.bca_disconnects(), ["2/7"], "the request waited for the decision row")
+        self.logged("a2dp_idle decision=drop")
+
     def test_a2dp_untouched_in_a_wired_session(self):
         self.use_clock()
         self.shim.busy = 1

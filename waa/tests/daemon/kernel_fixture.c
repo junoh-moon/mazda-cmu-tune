@@ -531,6 +531,15 @@ ssize_t write(int fd, const void *buf, size_t n)
         if (len > 5 && !memcmp(path + len - 5, ".part", 5))
             poll(NULL, 0, atoi(stall));
     }
+    /* WAA_TEST_ROW_STALL: the first write holding that text (a journal row) stalls WAA_TEST_ROW_STALL_MS, as a
+       flash write can on the car (logw maxima 1.6 s); WAA_TEST_ROW_STALL_MARK is created when the stall begins */
+    static int row_stalled;
+    const char *row = getenv("WAA_TEST_ROW_STALL");
+    if (row && !row_stalled && memmem(buf, n, row, strlen(row))) {
+        row_stalled = 1;
+        close(open(getenv("WAA_TEST_ROW_STALL_MARK"), O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
+        poll(NULL, 0, atoi(getenv("WAA_TEST_ROW_STALL_MS")));
+    }
     ssize_t rc = real_write(fd, buf, n);
     int saved_errno = errno;
     if (response_clock && getpid() == coordinator && rc >= 4 && isatty(fd)) {

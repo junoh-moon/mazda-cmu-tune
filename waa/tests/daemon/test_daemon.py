@@ -1361,6 +1361,9 @@ class Trial(unittest.TestCase):
     def test_a2dp_dropped_at_activation_when_already_quiet(self):
         """0020: paused 10.5 s before AA became active; music goes at the activation, after 4 (the order
         BCA processed 4 and 6 in on the car: 0021 82,374/82,389 ms)."""
+        aac = self.root / "waa-aac"  # AA music of an earlier session: not this one's
+        aac.mkdir()
+        (aac / "state").write_text("start_ms=4242 playing_ms=4300 starts=1\n")
         self.a2dp_session(["signal 2 3 7 100 -", "signal 4 3 7 100 -", "btmusic 3"], quiet=10.5)
         self.logged("bca_drop service=2 device=7 sent=1")
         self.assertRegex(self.log(), r"a2dp_idle decision=drop at_ms=\d+ quiet_ms=1\d{4}\b")
@@ -1371,6 +1374,8 @@ class Trial(unittest.TestCase):
         the status (still not playing) starts the ten seconds again."""
         self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"])
         self.assertEqual(self.bca_disconnects(), [])
+        self.advance(5)  # the connection is 5 s and more older than the change below
+        self.assertEqual(self.a2dp_drops(), [])
         self.bca_cmd("btmusic 1")
         self.bca_fence()
         self.advance(8)
@@ -1464,6 +1469,20 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.a2dp_drops(), [])
         self.assertNotIn("a2dp_idle", self.log())
         self.assertEqual(self.bca_disconnects(), [])
+
+    def test_a2dp_another_phones_play_leaves_the_window_open(self):
+        """Another phone's music playing at the activation and again in the session; then the AA phone's music,
+        paused, is dropped."""
+        self.a2dp_session(["signal 2 3 8 100 -", "btmusic 2"], quiet=1)
+        self.bca_cmd("btmusic 3")
+        self.bca_cmd("btmusic 2")
+        self.bca_cmd("signal 2 6 8 103 -")
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 3")
+        self.bca_fence()
+        self.advance(10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.assertEqual(self.bca_disconnects(), ["2/7"])
 
     def test_a2dp_untouched_in_a_wired_session(self):
         self.use_clock()

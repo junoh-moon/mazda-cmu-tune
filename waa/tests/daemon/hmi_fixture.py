@@ -72,6 +72,12 @@ class Receiver(dbus.service.Object):
         print("pairing", int(paired), flush=True)
 
 
+def sync(conn):
+    """A round trip through the bus daemon: what this connection sent is on its way to every receiver before
+    whatever the other connection sends next (the bus daemon handles one connection's messages in order)."""
+    conn.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId", "", [])
+
+
 def issue(line):
     if line == "handsfree-count":
         print(adapter.handsfree_queries, flush=True)
@@ -82,6 +88,7 @@ def issue(line):
         return
     if line.startswith("btmusic "):
         music.StreamingPlayerStatus(dbus.UInt32(int(line.split()[1])), dbus.UInt32(0))
+        sync(music_bus)
         return
     if line.startswith("btmusic-spoof "):
         spoof(int(line.split()[1]))
@@ -96,6 +103,7 @@ def issue(line):
         profiles[args[0]] = (*args[1:], path)
     else:
         adapter.ConnectionStatusResp(*args, (path.encode() + (b"\0" if path else b""),))
+        sync(bus)
 
 
 pending = bytearray()
@@ -115,7 +123,9 @@ def command(source, condition):
 
 
 adapter = BCA(dbus.service.BusName(bca, bus), "/com/jci/bca")
-music = BtMusic(dbus.service.BusName("com.jci.btmusic", bus), "/com/jci/btmusic")
+# Its own connection, as on the car (another process than BCA): the daemon must ask for this name's owner.
+music_bus = dbus.bus.BusConnection(sys.argv[1])
+music = BtMusic(dbus.service.BusName("com.jci.btmusic", music_bus), "/com/jci/btmusic")
 receiver = Receiver(dbus.service.BusName(aapa, bus), "/com/jci/aapa")
 loop = GLib.MainLoop()
 GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, command)

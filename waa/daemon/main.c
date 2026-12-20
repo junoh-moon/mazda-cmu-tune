@@ -882,6 +882,8 @@ static void a2dp_close(const char *why, int64_t now)
 static int64_t a2dp_due(void)
 {
     int64_t due = ai.sent_at ? ai.sent_at + A2DP_RESULT_MS : 0, end = d.connected_at + A2DP_WINDOW_MS;
+    if (d.connected_at && !ai.closed && ai.played)
+        return d.connected_at;
     if (!d.connected_at || ai.closed || !ai.up || ai.dev != d.offer_device)
         return due;
     int64_t t = ai.ps && ai.ps != 2 && !ai.tried ? (ai.ps_at > ai.up_at ? ai.ps_at : ai.up_at) + A2DP_QUIET_MS : end;
@@ -936,7 +938,7 @@ void a2dp_player(unsigned status)
         return;
     ai.ps = status;
     ai.ps_at = now;
-    ai.played |= status == 2 && d.connected_at;
+    ai.played |= status == 2 && d.connected_at && ai.dev == d.offer_device;
     note("btmusic player=%u", status);
     a2dp_check(now);
 }
@@ -978,10 +980,9 @@ static void observe_activation(const struct receiver *s)
         d.connected_at = now;
         bca_aa_drop_connected(); /* bus.c: 4/6 already connected when AA started */
         ai.drops = 0;
-        ai.played = ai.up && ai.ps == 2;
+        ai.played = ai.up && ai.ps == 2 && ai.dev == d.offer_device;
         ai.closed = !strcmp(setting("WAA_A2DP_IDLE", "1"), "0");
-        ai.aac = ai.closed ? 0 : stream_aac_start_ms();
-        a2dp_check(now); /* music (2) quiet already: after 4/6 */
+        ai.aac = ai.closed ? 0 : stream_aac_start_ms(); /* decided on the loop's timer, after queued signals */
         if (!d.starting)
             stream_accepted(); /* H2: the accept first seen here (no "starting" state was observed) */
         stream_connected(); /* G2: a CONNECTED wireless session clears the saved misses now, not at its end */
@@ -2137,7 +2138,7 @@ static int run(void)
                 bus = NULL;
                 busfd = -1;
                 owner[0] = 0;
-                ai.ps = 0; /* player statuses may be missed until the bus is back */
+                ai.ps = ai.up = 0; /* rows and player statuses may be missed until the bus is back */
                 next_bus = now + 1000;
                 note("hmi_disconnected");
                 continue;
@@ -2153,6 +2154,7 @@ static int run(void)
                     if (d.phase != IDLE)
                         finish("bca-owner-changed", 1);
                     owner[0] = 0;
+                    ai.ps = ai.up = 0; /* a new BCA's music connection is not this one */
                     next_query = 0;
                 } else if (rc > 0) {
                     if (d.signals < UINT_MAX)
@@ -2294,7 +2296,7 @@ static int run(void)
         if (d.fallback_due && d.fallback_due < until)
             until = d.fallback_due;
         int64_t a2dp = a2dp_due();
-        if (a2dp && now >= a2dp) {
+        if (a2dp && now >= a2dp && !backlog) {
             a2dp_check(now);
             a2dp = a2dp_due();
         }

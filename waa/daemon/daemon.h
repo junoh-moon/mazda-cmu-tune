@@ -95,8 +95,11 @@ int link_tick(int64_t *until); /* one when this pass sampled the wireless second
 void radio_probe_start(void);
 /* BCA's latest status of a Bluetooth service (bus.c), for the minute link row. */
 void bca_state(unsigned service, unsigned status);
-void bca_aa_drop(unsigned service, unsigned device); /* main.c: the stock AA policy, see there */
-void bca_aa_drop_connected(void);                   /* bus.c */
+int bca_aa_drop(unsigned service, unsigned device); /* main.c: the stock AA policy, see there; 1 sent */
+void bca_aa_drop_connected(void);                  /* bus.c */
+void a2dp_row(unsigned status, unsigned device);   /* main.c: music (2) rows and the player status for the */
+void a2dp_player(unsigned status);                 /* A2DP idle drop */
+int btmusic_message(DBusConnection *c, DBusMessage *m); /* bus.c: 1 for the player status signal */
 /* The receiver's connection, found once in /proc/net/tcp; its receive queue by inet_diag (-1 none). */
 long receiver_rxq(void);
 /* The TCP_INFO of the latest receiver_rxq answer (valid 0: none; rtt, rttvar and rto in microseconds;

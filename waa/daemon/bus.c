@@ -5,6 +5,7 @@
 
 #define BCA "com.jci.bca"
 #define BCA_PATH "/com/jci/bca"
+#define BTMUSIC "com.jci.btmusic" /* name, path /com/jci/btmusic and interface of the stock jciBTMUSIC */
 
 DBusMessage *bus_call(DBusConnection *c, DBusMessage *m)
 {
@@ -62,6 +63,11 @@ void bca_subscribe(DBusConnection *c)
                        "type='signal',sender='org.freedesktop.DBus',"
                        "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" BCA "'",
                        NULL);
+    /* The phone's music player state, broadcast on this HMI bus (svcjcibtmusic.so 0xa9d0/0x1c01c). */
+    dbus_bus_add_match(c,
+                       "type='signal',sender='" BTMUSIC "',path='/com/jci/btmusic',"
+                       "interface='" BTMUSIC "',member='StreamingPlayerStatus'",
+                       NULL);
 }
 
 static int bus_owner(DBusConnection *c, const char *svc, char owner[256])
@@ -85,6 +91,22 @@ static int bus_owner(DBusConnection *c, const char *svc, char owner[256])
 int bca_owner(DBusConnection *c, char owner[256])
 {
     return bus_owner(c, BCA, owner);
+}
+
+/* StreamingPlayerStatus(u player, u reason) from com.jci.btmusic's owner: 1 stopped, 2 playing, 3 paused
+   (car logs: AVRCP play status + 1). The owner is asked again only when another sender speaks. */
+int btmusic_message(DBusConnection *c, DBusMessage *m)
+{
+    static char music[256];
+    dbus_uint32_t player, reason;
+    if (!dbus_message_is_signal(m, BTMUSIC, "StreamingPlayerStatus") ||
+        !dbus_message_has_path(m, "/com/jci/btmusic"))
+        return 0;
+    if (dbus_message_has_signature(m, "uu") &&
+        (dbus_message_has_sender(m, music) || (bus_owner(c, BTMUSIC, music) && dbus_message_has_sender(m, music))) &&
+        dbus_message_get_args(m, NULL, DBUS_TYPE_UINT32, &player, DBUS_TYPE_UINT32, &reason, DBUS_TYPE_INVALID))
+        a2dp_player(player);
+    return 1;
 }
 
 /* Confirm NMS returned (success, idle) for wlan0 on the stock service bus.
@@ -165,6 +187,8 @@ static void status_row(const dbus_uint32_t v[4], int query)
          (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
     if (aa_drops(v))
         bca_aa_drop(v[0], v[2]);
+    if (v[0] == 2)
+        a2dp_row(v[1], v[2]);
     if (v[0] == WAA_SERVICE_ID) {
         int idle = !v[2] && (v[1] == 0 || v[1] == 6) && (v[3] == 0 || v[3] == 103);
         tried16 += !idle;

@@ -4,6 +4,7 @@ import sys
 import time
 
 import dbus
+import dbus.lowlevel
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
@@ -41,6 +42,30 @@ class BCA(dbus.service.Object):
         pass
 
 
+class BtMusic(dbus.service.Object):
+    """The stock jciBTMUSIC's player status broadcast (svcjcibtmusic.so: JCIDBUS_signal_create at 0xaa20 on
+    /com/jci/btmusic, interface com.jci.btmusic, two ui32 parameters 0xaa5c/0xaa84, no destination from its one
+    caller 0x1c01c, on the HMI connection it opens at 0x1a624). Values on the car (upload 72326711): 3 at
+    46.682 s (paused), 2 at 79.145 s (A2DP stream playing), 3 at 87.233 s; reason 0 in all 303 seen."""
+    @dbus.service.signal("com.jci.btmusic", signature="uu")
+    def StreamingPlayerStatus(self, status, reason):
+        pass
+
+
+def spoof(status):
+    """The same signal from a connection that does not own com.jci.btmusic: broadcast and sent to each peer."""
+    other = dbus.bus.BusConnection(sys.argv[1])
+    targets = [None] + [n for n in bus.list_names() if n.startswith(":") and n != other.get_unique_name()]
+    for target in targets:
+        m = dbus.lowlevel.SignalMessage("/com/jci/btmusic", "com.jci.btmusic", "StreamingPlayerStatus")
+        if target:
+            m.set_destination(target)
+        m.append(dbus.UInt32(status), dbus.UInt32(0), signature="uu")
+        other.send_message(m)
+    other.flush()
+    other.close()
+
+
 class Receiver(dbus.service.Object):
     @dbus.service.method(aapa, in_signature="b", out_signature="")
     def BTPairingResult(self, paired):
@@ -54,6 +79,12 @@ def issue(line):
     if line == "disconnects":
         print("disconnects", *adapter.disconnects, flush=True)
         adapter.disconnects.clear()
+        return
+    if line.startswith("btmusic "):
+        music.StreamingPlayerStatus(dbus.UInt32(int(line.split()[1])), dbus.UInt32(0))
+        return
+    if line.startswith("btmusic-spoof "):
+        spoof(int(line.split()[1]))
         return
     if line == "barrier":
         print("barrier", flush=True)
@@ -84,6 +115,7 @@ def command(source, condition):
 
 
 adapter = BCA(dbus.service.BusName(bca, bus), "/com/jci/bca")
+music = BtMusic(dbus.service.BusName("com.jci.btmusic", bus), "/com/jci/btmusic")
 receiver = Receiver(dbus.service.BusName(aapa, bus), "/com/jci/aapa")
 loop = GLib.MainLoop()
 GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, command)

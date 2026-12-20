@@ -73,6 +73,8 @@ void stream_session_end(int accepted, int connected, const char *session);
    ended session that ended after the end read gets one late row and is not the next session's */
 enum { STREAM_REREAD_MS = 2500 };
 void stream_end_reread(void);
+/* the adapter state's start_ms now (its latest AAC Start, 0: none or unreadable), one read: main.c's A2DP idle drop */
+long long stream_aac_start_ms(void);
 /* the preload's arrival-gap records (waa/aacfix/gaps.c, <WAA_AAC_DIR>/gaps) not printed yet: agap rows; at each
    minute sample, a session's end and its re-read */
 void stream_gap_rows(void);

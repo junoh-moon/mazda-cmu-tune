@@ -932,7 +932,7 @@ class Storage(unittest.TestCase):
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
                 "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "video_secs", "input",
-                "bca_drop", "rearm_steps", "redial_teardown"}
+                "bca_drop", "rearm_steps", "redial_teardown", "a2dp_idle", "btmusic"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     MEASURE = {"video_short"}  # surplus-funded: it must not displace a master row
     RECEIPT = {"ap_checkpoint", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}

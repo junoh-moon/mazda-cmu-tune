@@ -1287,11 +1287,12 @@ class Trial(unittest.TestCase):
         self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0])
         return self.bca.stdout.readline().split()[1:]
 
-    def test_aa_drops_phone_book_and_messages_like_the_stock(self):
+    def test_aa_drops_phone_book_and_messages_and_music_only_when_idle(self):
         """Mazda's bca_disconnectProfileForAndroidAuto: phone book (4) and messages (6) are off while AA runs,
         and the stock BCA connects them again when AA ends; it does that only when the phone's AA pairing
-        request comes (~121 s into a wireless session). Music (2) is left to the stock (codex s204: an HMI
-        disconnect of 2 clears BCA's retry data), and another phone's 4/6 is not ours. Uploads ws68/xSJc: these services connected in
+        request comes (~121 s into a wireless session). Music (2) is dropped early only on the player status
+        rule (the test_a2dp_* tests); without any player status, as here, it is left to the stock. Another
+        phone's 4/6 is not ours. Uploads ws68/xSJc: these services connected in
         the power-save sessions. The daemon asks BCA to disconnect them while the wireless session is live:
         those already connected at the start, then each new connect; never hands-free (1), and nothing
         outside the session."""
@@ -1314,12 +1315,203 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.bca_disconnects(), ["6/7"])
         tcp.close()
         self.logged("finish reason=disconnected")
-        for svc in (4, 6):  # the stock reconnects them when AA ends
+        # The stock reconnects them when AA ends: measured after the stock's own disconnect (boot 87: 2, 4, 6
+        # connected again 1.8-3.3 s after AA ended); after a daemon disconnect it is a reading of the stock code
+        # (event 83 in bca_TopState_EventHandler, 0x11880-0x1195c, reads no record of who disconnected).
+        for svc in (4, 6):
             self.bca_cmd(f"signal {svc} 6 7 103 -")
             self.bca_cmd(f"signal {svc} 3 7 100 -")
         wait_for(lambda: self.log().count("bca service=6 status=3 device=7 result=100") == 2)
         self.assertEqual(self.bca_disconnects(), [])
         self.assertEqual(self.log().count("bca_drop "), 2)
+        self.assertNotIn("a2dp_idle", self.log())  # music connected, no player status: the stock's
+
+    # A-idle (mazda-bt/AIDLE-PLAN.md): music (2) of the AA phone is dropped while AA runs, once it has been quiet.
+    # Fixture evidence: the player status values and their timing are the car's (72326711 = upload 0020, boot
+    # 0020 of cmu-20261219-_OXH: PS 3 at 46.682 s, A2DP connected 44.88 s, AA active 57.19 s; c8ed5f8e = 0021:
+    # A2DP connected 79.88 s, PS 3 80.292 s, active 82.70 s); a disconnect brings no player status (72326711
+    # 178.088 s: the last value 2 stays).
+    def a2dp_session(self, before=(), quiet=0):
+        """A wireless session of phone 7 started after the fixture lines `before` and `quiet` seconds."""
+        self.use_clock()
+        self.radio_session_fixture()
+        self.start()
+        for line in before:
+            self.bca_cmd(line)
+        if before:
+            self.bca_fence()
+        if quiet:
+            self.advance(quiet)
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        tcp = self.happy(link)
+        self.logged("tcp_accepted source=active")
+        return tcp
+
+    def bca_fence(self):
+        """Wait until the daemon has handled every earlier fixture line: one sender, so the signals keep their
+        order, and the row of an unused service shows the last one arrived."""
+        self.fences = getattr(self, "fences", 0) + 1
+        self.bca_cmd(f"signal 9 3 {self.fences} 100 -")
+        self.logged(f"bca service=9 status=3 device={self.fences} ")
+
+    def a2dp_drops(self):
+        return [r for r in self.log().splitlines() if "bca_drop service=2 " in r]
+
+    def test_a2dp_dropped_at_activation_when_already_quiet(self):
+        """0020: paused 10.5 s before AA became active; music goes at the activation, after 4 (the order
+        BCA processed 4 and 6 in on the car: 0021 82,374/82,389 ms)."""
+        self.a2dp_session(["signal 2 3 7 100 -", "signal 4 3 7 100 -", "btmusic 3"], quiet=10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.assertRegex(self.log(), r"a2dp_idle decision=drop at_ms=\d+ quiet_ms=1\d{4}\b")
+        self.assertEqual(self.bca_disconnects(), ["4/7", "2/7"])
+
+    def test_a2dp_drop_waits_for_ten_quiet_seconds(self):
+        """0021: the status came 2.4 s before the activation, so nothing at the activation; a later change of
+        the status (still not playing) starts the ten seconds again."""
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"])
+        self.assertEqual(self.bca_disconnects(), [])
+        self.bca_cmd("btmusic 1")
+        self.bca_fence()
+        self.advance(8)
+        self.assertEqual(self.a2dp_drops(), [])
+        self.advance(2.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.assertRegex(self.log(), r"a2dp_idle decision=drop at_ms=\d+ quiet_ms=1\d{4}\b")
+        self.assertEqual(self.bca_disconnects(), ["2/7"])
+
+    def test_a2dp_kept_when_playing_at_activation(self):
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 2"], quiet=10.5)
+        self.logged("a2dp_idle decision=keep why=played")
+        self.bca_cmd("btmusic 3")
+        self.advance(12)
+        self.assertEqual(self.a2dp_drops(), [])
+        self.assertEqual(self.bca_disconnects(), [])
+
+    def test_a2dp_kept_after_playing_in_the_session(self):
+        """6a79ac86/6bb78318/dc51a4f9: paused under a second before the activation, playing again 3-5 s after
+        it (AA took the music over): nothing is dropped in the session, even when it pauses again."""
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"])
+        self.bca_cmd("btmusic 2")
+        self.bca_fence()
+        self.logged("a2dp_idle decision=keep why=played")
+        self.bca_cmd("btmusic 3")
+        self.advance(12)
+        self.assertEqual(self.a2dp_drops(), [])
+        self.assertEqual(self.bca_disconnects(), [])
+
+    def test_a2dp_stale_status_cleared_at_disconnect(self):
+        """A status before a disconnect is not one of the next connection (none comes with a disconnect), and
+        a connection that brings no status is the stock's (36d8d21e: none in 44 s)."""
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3", "signal 2 6 7 103 -", "signal 2 3 7 100 -"],
+                          quiet=10.5)
+        self.advance(12)
+        self.assertEqual(self.a2dp_drops(), [])
+        self.advance(89)
+        self.logged("a2dp_idle decision=keep why=no-status")
+        self.assertEqual(self.a2dp_drops(), [])
+        self.assertEqual(self.bca_disconnects(), [])
+
+    def test_a2dp_window_closes_100_s_after_activation(self):
+        self.a2dp_session()
+        self.advance(91)
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 3")
+        self.bca_fence()
+        self.advance(9.5)
+        self.logged("a2dp_idle decision=keep why=window")
+        self.advance(3)
+        self.assertEqual(self.a2dp_drops(), [])
+        self.assertEqual(self.bca_disconnects(), [])
+
+    def test_a2dp_new_connections_in_the_session(self):
+        """A connection made while AA runs gets the same rule; at most two drops a session."""
+        self.a2dp_session()
+        self.advance(20)
+        for n in range(3):
+            self.bca_cmd("signal 2 3 7 100 -")
+            self.bca_cmd("btmusic 3")
+            self.bca_fence()
+            self.advance(10.5)
+            if n < 2:
+                wait_for(lambda: len(self.a2dp_drops()) == n + 1)
+            self.bca_cmd("signal 2 6 7 103 -")
+        self.logged("bca service=2 status=6 device=7")
+        self.assertEqual(len(self.a2dp_drops()), 2)
+        self.assertEqual(self.bca_disconnects(), ["2/7", "2/7"])
+
+    def test_a2dp_kept_once_aa_music_started(self):
+        """The preload's AAC Start of this session (state start_ms above the one at the activation) is AA
+        music: the window closes even without a player status 2."""
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"])
+        aac = self.root / "waa-aac"
+        aac.mkdir(exist_ok=True)
+        (aac / "state").write_text("start_ms=4242 playing_ms=4300 starts=1\n")
+        self.advance(12)
+        self.logged("a2dp_idle decision=keep why=aa-media")
+        self.assertEqual(self.a2dp_drops(), [])
+        self.assertEqual(self.bca_disconnects(), [])
+
+    def test_a2dp_other_phone_and_outside_the_session_untouched(self):
+        tcp = self.a2dp_session(["signal 2 3 8 100 -", "btmusic 3"], quiet=10.5)
+        self.advance(12)  # music of another phone than the AA one
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.bca_cmd("signal 2 3 7 100 -")  # the AA phone's music after the session
+        self.bca_cmd("btmusic 1")
+        self.bca_fence()
+        self.advance(12)
+        self.assertEqual(self.a2dp_drops(), [])
+        self.assertNotIn("a2dp_idle", self.log())
+        self.assertEqual(self.bca_disconnects(), [])
+
+    def test_a2dp_untouched_in_a_wired_session(self):
+        self.use_clock()
+        self.shim.busy = 1
+        self.shim.save()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.logged("wired-session")
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 3")
+        self.bca_fence()
+        self.advance(12)
+        self.assertNotIn("a2dp_idle", self.log())
+        self.assertEqual(self.bca_disconnects(), [])
+
+    def test_a2dp_spoofed_player_status_ignored(self):
+        """Only com.jci.btmusic's owner speaks for the player: a broadcast from another connection never
+        reaches the daemon (the match names the sender), one sent to it directly is dropped by the owner check."""
+        self.a2dp_session(["signal 2 3 7 100 -"])
+        self.bca_cmd("btmusic-spoof 3")
+        time.sleep(.5)
+        self.advance(12)
+        self.assertNotIn("btmusic player=3", self.log())
+        self.assertEqual(self.a2dp_drops(), [])
+        self.bca_cmd("btmusic 1")  # the owner's status is taken
+        self.bca_fence()
+        self.advance(10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+
+    def test_a2dp_no_change_logged_once_and_never_retried(self):
+        """BCA leaves music connected after the request: one row, no second request (the stock's 121 s path
+        is still there)."""
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"], quiet=10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.advance(3.5)
+        self.logged("a2dp_idle result=no-change")
+        self.advance(12)
+        self.assertEqual(len(self.a2dp_drops()), 1)
+        self.assertEqual(self.log().count("a2dp_idle result=no-change"), 1)
+        self.assertEqual(self.bca_disconnects(), ["2/7"])
+
+    def test_a2dp_idle_switched_off(self):
+        self.env["WAA_A2DP_IDLE"] = "0"
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"], quiet=10.5)
+        self.advance(12)
+        self.assertNotIn("a2dp_idle", self.log())
+        self.assertEqual(self.bca_disconnects(), [])
 
     def test_live_redial_offered_when_session_disconnects(self):
         """Car upload xSJc, boot 92: the phone left the Wi-Fi and dialled again while the session was live.

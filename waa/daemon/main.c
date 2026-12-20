@@ -839,13 +839,12 @@ void activation_handsfree_signal(const dbus_int32_t fields[4])
 /* Mazda's own Android Auto policy (bca_disconnectProfileForAndroidAuto, run by the stock only when the
    phone's AA pairing request comes, about 121 s into a wireless session): phone book (4) and messages (6)
    of the AA phone are off while AA runs; at AA end the stock connects them again (MAP while HFP is up,
-   PBAP through PBA's auto download). Called for a 4/6 row with status 3 (connected). Not music (2): an HMI
-   disconnect of 2 also clears BCA's lost-link retry data and can save "music off" for the next ignition
-   (codex s204); the stock drops it itself. Hands-free (1) and AA Wireless (16) are never touched. */
-void bca_aa_drop(unsigned service, unsigned device)
+   PBAP through PBA's auto download). Called for a 4/6 row with status 3 (connected), and for music (2)
+   only by the idle rule below. Hands-free (1) and AA Wireless (16) are never touched. */
+int bca_aa_drop(unsigned service, unsigned device)
 {
     if (!d.connected_at || !bus || !*owner || device != d.offer_device)
-        return;
+        return 0;
     DBusMessage *m = dbus_message_new_method_call(owner, "/com/jci/bca", "com.jci.bca", "DisconnectRequest");
     dbus_uint32_t s = service, dev = device;
     int sent = 0;
@@ -856,6 +855,90 @@ void bca_aa_drop(unsigned service, unsigned device)
         dbus_message_unref(m);
     }
     note("bca_drop service=%u device=%u sent=%d", service, device, sent);
+    return sent;
+}
+
+/* Music (2) of the AA phone goes early only while the phone's player is quiet (mazda-bt/AIDLE-PLAN.md): the
+   stock drops it at the phone's AA pairing request (~121 s), and a drop while music plays or has just paused
+   (the phone keeps A2DP open about 3 s) stops the player. Within 100 s of the activation, before any player
+   status 2 or AA music (the preload's AAC Start) in the session: the player status received since this
+   connection is not 2 and 10 s have passed since it last changed and since the connection. Once per
+   connection, twice a session; no retry, the stock's own drop stays. Off with WAA_A2DP_IDLE=0. */
+enum { A2DP_QUIET_MS = 10000, A2DP_WINDOW_MS = 100000, A2DP_RESULT_MS = 3000 };
+static struct {
+    unsigned ps, dev; /* ps: player status since this connection, 0 none */
+    int up, tried, drops, closed, played;
+    int64_t ps_at, up_at, sent_at;
+    long long aac; /* the preload's start_ms at the activation */
+} ai;
+
+static void a2dp_close(const char *why, int64_t now)
+{
+    ai.closed = 1;
+    if (ai.up && ai.dev == d.offer_device && !ai.drops)
+        note("a2dp_idle decision=keep why=%s at_ms=%lld", why, (long long)(now - d.connected_at));
+}
+
+static int64_t a2dp_due(void)
+{
+    int64_t due = ai.sent_at ? ai.sent_at + A2DP_RESULT_MS : 0, end = d.connected_at + A2DP_WINDOW_MS;
+    if (!d.connected_at || ai.closed || !ai.up || ai.dev != d.offer_device)
+        return due;
+    int64_t t = ai.ps && ai.ps != 2 && !ai.tried ? (ai.ps_at > ai.up_at ? ai.ps_at : ai.up_at) + A2DP_QUIET_MS : end;
+    t = t < end ? t : end;
+    return due && due < t ? due : t;
+}
+
+static void a2dp_check(int64_t now)
+{
+    if (ai.sent_at && now >= ai.sent_at + A2DP_RESULT_MS) {
+        if (d.connected_at && ai.up && ai.tried)
+            note("a2dp_idle result=no-change");
+        ai.sent_at = 0;
+    }
+    if (!d.connected_at || ai.closed)
+        return;
+    if (ai.played || now >= d.connected_at + A2DP_WINDOW_MS) {
+        a2dp_close(ai.played ? "played" : ai.ps ? "window" : "no-status", now);
+        return;
+    }
+    int64_t quiet = now - (ai.ps_at > ai.up_at ? ai.ps_at : ai.up_at);
+    if (!ai.up || ai.dev != d.offer_device || ai.tried || !ai.ps || ai.ps == 2 || quiet < A2DP_QUIET_MS)
+        return;
+    if (stream_aac_start_ms() > ai.aac) {
+        a2dp_close("aa-media", now);
+        return;
+    }
+    ai.tried = 1;
+    note("a2dp_idle decision=drop at_ms=%lld quiet_ms=%lld", (long long)(now - d.connected_at), (long long)quiet);
+    ai.sent_at = bca_aa_drop(2, ai.dev) ? now : 0;
+    ai.closed = ++ai.drops >= 2;
+}
+
+void a2dp_row(unsigned status, unsigned device)
+{
+    int64_t now = wpp_now_ms();
+    if (status == 3 && !(ai.up && ai.dev == device)) {
+        ai.up_at = now;
+        ai.tried = 0;
+    }
+    if (status != 3 || !(ai.up && ai.dev == device))
+        ai.ps = 0; /* a disconnect brings no player status: the last one is not the next connection's */
+    ai.up = status == 3;
+    ai.dev = device;
+    a2dp_check(now);
+}
+
+void a2dp_player(unsigned status)
+{
+    int64_t now = wpp_now_ms();
+    if (!ai.up || status == ai.ps)
+        return;
+    ai.ps = status;
+    ai.ps_at = now;
+    ai.played |= status == 2 && d.connected_at;
+    note("btmusic player=%u", status);
+    a2dp_check(now);
 }
 
 static const char *handsfree_peer(dbus_int32_t fields[4])
@@ -893,7 +976,12 @@ static void observe_activation(const struct receiver *s)
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
-        bca_aa_drop_connected(); /* bus.c: 2/4/6 already connected when AA started */
+        bca_aa_drop_connected(); /* bus.c: 4/6 already connected when AA started */
+        ai.drops = 0;
+        ai.played = ai.up && ai.ps == 2;
+        ai.closed = !strcmp(setting("WAA_A2DP_IDLE", "1"), "0");
+        ai.aac = ai.closed ? 0 : stream_aac_start_ms();
+        a2dp_check(now); /* music (2) quiet already: after 4/6 */
         if (!d.starting)
             stream_accepted(); /* H2: the accept first seen here (no "starting" state was observed) */
         stream_connected(); /* G2: a CONNECTED wireless session clears the saved misses now, not at its end */
@@ -2049,6 +2137,7 @@ static int run(void)
                 bus = NULL;
                 busfd = -1;
                 owner[0] = 0;
+                ai.ps = 0; /* player statuses may be missed until the bus is back */
                 next_bus = now + 1000;
                 note("hmi_disconnected");
                 continue;
@@ -2058,7 +2147,7 @@ static int run(void)
                 DBusMessage *m = dbus_connection_pop_message(bus);
                 if (!m)
                     break;
-                int rc = bca_message(m, owner, &e);
+                int rc = btmusic_message(bus, m) ? 0 : bca_message(m, owner, &e);
                 dbus_message_unref(m);
                 if (rc < 0) {
                     if (d.phase != IDLE)
@@ -2204,6 +2293,13 @@ static int run(void)
             until = d.first_deadline;
         if (d.fallback_due && d.fallback_due < until)
             until = d.fallback_due;
+        int64_t a2dp = a2dp_due();
+        if (a2dp && now >= a2dp) {
+            a2dp_check(now);
+            a2dp = a2dp_due();
+        }
+        if (a2dp && a2dp < until)
+            until = a2dp;
         if (d.activation_due && d.activation_due < until)
             until = d.activation_due;
         if (next_memory > now && next_memory < until)

@@ -912,8 +912,8 @@ static void a2dp_check(int64_t now)
         return;
     }
     ai.tried = 1;
+    ai.sent_at = bca_aa_drop(2, ai.dev) ? now : 0; /* before the decision row: a flash write can stall */
     note("a2dp_idle decision=drop at_ms=%lld quiet_ms=%lld", (long long)(now - d.connected_at), (long long)quiet);
-    ai.sent_at = bca_aa_drop(2, ai.dev) ? now : 0;
     ai.closed = ++ai.drops >= 2;
 }
 

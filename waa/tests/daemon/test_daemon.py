@@ -1389,6 +1389,7 @@ class Trial(unittest.TestCase):
         self.a2dp_session(["signal 2 3 7 100 -", "btmusic 2"], quiet=10.5)
         self.logged("a2dp_idle decision=keep why=played")
         self.bca_cmd("btmusic 3")
+        self.bca_fence()
         self.advance(12)
         self.assertEqual(self.a2dp_drops(), [])
         self.assertEqual(self.bca_disconnects(), [])
@@ -1401,6 +1402,7 @@ class Trial(unittest.TestCase):
         self.bca_fence()
         self.logged("a2dp_idle decision=keep why=played")
         self.bca_cmd("btmusic 3")
+        self.bca_fence()
         self.advance(12)
         self.assertEqual(self.a2dp_drops(), [])
         self.assertEqual(self.bca_disconnects(), [])
@@ -1448,10 +1450,11 @@ class Trial(unittest.TestCase):
     def test_a2dp_kept_once_aa_music_started(self):
         """The preload's AAC Start of this session (state start_ms above the one at the activation) is AA
         music: the window closes even without a player status 2."""
-        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"])
         aac = self.root / "waa-aac"
-        aac.mkdir(exist_ok=True)
-        (aac / "state").write_text("start_ms=4242 playing_ms=4300 starts=1\n")
+        aac.mkdir()
+        (aac / "state").write_text("start_ms=3210 playing_ms=3300 starts=1\n")  # an earlier session's
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"])
+        (aac / "state").write_text("start_ms=4242 playing_ms=4300 starts=2\n")
         self.advance(12)
         self.logged("a2dp_idle decision=keep why=aa-media")
         self.assertEqual(self.a2dp_drops(), [])
@@ -1483,6 +1486,28 @@ class Trial(unittest.TestCase):
         self.advance(10.5)
         self.logged("bca_drop service=2 device=7 sent=1")
         self.assertEqual(self.bca_disconnects(), ["2/7"])
+
+    def test_a2dp_status_that_came_during_a_blocking_pass_is_read_first(self):
+        """The activation pass sends the pairing result and the daemon is held 1.5 s after it (the fixture's
+        evidence delay, as a slow bus flush would): a playing status that arrives meanwhile is read before the
+        drop is decided, so music that just started is kept."""
+        self.env["WAA_TEST_EVIDENCE_DELAY_MS"] = "1500"
+        self.use_clock()
+        self.radio_session_fixture()
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 3")
+        self.bca_fence()
+        self.advance(10.5)
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.bca_cmd("btmusic 2")  # the daemon is still held
+        self.logged("a2dp_idle decision=keep why=played")
+        self.assertEqual(self.a2dp_drops(), [])
 
     def test_a2dp_untouched_in_a_wired_session(self):
         self.use_clock()

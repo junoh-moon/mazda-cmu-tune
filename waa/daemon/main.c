@@ -2296,7 +2296,8 @@ static int run(void)
         if (d.fallback_due && d.fallback_due < until)
             until = d.fallback_due;
         int64_t a2dp = a2dp_due();
-        if (a2dp && now >= a2dp && !backlog) {
+        struct pollfd queued = {busfd, POLLIN, 0}; /* a status that came during this pass is read first */
+        if (a2dp && now >= a2dp && !backlog && !(bus && poll(&queued, 1, 0) > 0)) {
             a2dp_check(now);
             a2dp = a2dp_due();
         }

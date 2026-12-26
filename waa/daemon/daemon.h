@@ -125,6 +125,35 @@ void radio_probe_stop(void);
 /* calllink.c: the hands-free voice link as the stock Bluetooth stack holds it, read on the wireless second.
    pid and born name the stack process (the boot record's); 0 while none is known. */
 void calllink_tick(long pid, unsigned long long born);
+/* The latest ACL scan: every connected entry (links), non-idle entries that are not connected (busy),
+   the single link's role and mode when there is exactly one, and the voice slot's state. */
+struct acl_now {
+    int valid, links, busy, slot, role, mode, voice;
+    long pid;
+    unsigned long long born;
+    int64_t at;
+};
+void calllink_acl(struct acl_now *out);
+/* One immediate read of the mapped stack memory for the execution-time guard (1 valid look, 0 otherwise). */
+int calllink_acl_fresh(struct acl_now *out);
+/* btsniff.c: automatic ACL Sniff control for wireless AA sessions (README "BT Sniff control"). */
+void btsniff_reset(void);
+void btsniff_session_start(long long now);
+void btsniff_session_end(long long now);
+void btsniff_tick(long long now);
+void btsniff_bca(long long now, unsigned service, unsigned status);
+void btsniff_bthf(long long now, unsigned state, unsigned call1, unsigned call2);
+void btsniff_call_lost(void); /* BTHF owner change or bad signal: call state only */
+void btsniff_state_lost(void); /* HMI bus/BCA loss: call and service state unknown */
+/* bdsreq.c: one stock BDS ReqSniff on the service bus (com.jci.bds SendCommand opcode 27).
+   The guard is called after the bus is open and again immediately before the message is sent.
+   0 not sent, 1 method reply received, 2 sent but no reply (timeout: never resend). */
+enum { BDS_SNIFF_NOT_SENT, BDS_SNIFF_REPLIED, BDS_SNIFF_UNKNOWN };
+int bds_req_sniff(int on, int (*guard)(void *), void *ctx);
+int bthf_message(DBusMessage *m); /* bus.c: BTHF CallStatus signal and owner change */
+void hmi_bus_register(DBusConnection *c);
+int hmi_bus_pending(void); /* 1 when no HMI bus is registered or unread input is waiting */
+void hmi_state_reset(void); /* bus.c: forget change-only BCA/BTMusic caches after a bus/owner loss */
 const char *build_id(void);
 void startup_rows(void);
 int bds_find(struct record *r);

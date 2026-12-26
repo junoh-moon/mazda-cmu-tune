@@ -14,6 +14,8 @@ bus = dbus.bus.BusConnection(sys.argv[1])
 bca = "com.jci.bca"
 aapa = "com.jci.aapa"
 profiles = {1: (3, 7, 100, "")}
+if "--hf-idle" in sys.argv:
+    profiles[1] = (6, 0, 103, "")
 
 
 class BCA(dbus.service.Object):
@@ -49,6 +51,14 @@ class BtMusic(dbus.service.Object):
     46.682 s (paused), 2 at 79.145 s (A2DP stream playing), 3 at 87.233 s; reason 0 in all 303 seen."""
     @dbus.service.signal("com.jci.btmusic", signature="uu")
     def StreamingPlayerStatus(self, status, reason):
+        pass
+
+
+class Bthf(dbus.service.Object):
+    """The stock com.jci.bthf CallStatus signal (svcjcibthf.so introspection); numbers are dummy strings
+    to prove the daemon never copies or logs them."""
+    @dbus.service.signal("com.jci.bthf", signature="uuu(ay)(ay)")
+    def CallStatus(self, state, call1, call2, number1, number2):
         pass
 
 
@@ -93,6 +103,12 @@ def issue(line):
     if line.startswith("btmusic-spoof "):
         spoof(int(line.split()[1]))
         return
+    if line.startswith("bthf "):
+        args = list(map(int, line.split()[1:4]))
+        bthf.CallStatus(dbus.UInt32(args[0]), dbus.UInt32(args[1]), dbus.UInt32(args[2]),
+                        (dbus.ByteArray(b"SECRET-CALL-1"),), (dbus.ByteArray(b"SECRET-CALL-2"),))
+        sync(bus)
+        return
     if line == "barrier":
         print("barrier", flush=True)
         return
@@ -126,6 +142,7 @@ adapter = BCA(dbus.service.BusName(bca, bus), "/com/jci/bca")
 # Its own connection, as on the car (another process than BCA): the daemon must ask for this name's owner.
 music_bus = dbus.bus.BusConnection(sys.argv[1])
 music = BtMusic(dbus.service.BusName("com.jci.btmusic", music_bus), "/com/jci/btmusic")
+bthf = Bthf(dbus.service.BusName("com.jci.bthf", bus), "/com/jci/bthf")
 receiver = Receiver(dbus.service.BusName(aapa, bus), "/com/jci/aapa")
 loop = GLib.MainLoop()
 GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, command)

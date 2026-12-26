@@ -932,7 +932,8 @@ class Storage(unittest.TestCase):
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
                 "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "video_secs", "input",
-                "bca_drop", "rearm_steps", "redial_teardown", "a2dp_idle", "btmusic"}
+                "bca_drop", "rearm_steps", "redial_teardown", "a2dp_idle", "btmusic",
+                "bthf_call", "bthf_call_bad_signal"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     MEASURE = {"video_short"}  # surplus-funded: it must not displace a master row
     RECEIPT = {"ap_checkpoint", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
@@ -998,7 +999,8 @@ class Storage(unittest.TestCase):
         # maxtx: the one evidence that the chip's AP failure limit was raised in a session (fwread.c)
         # video_hold: the session's video summary at the phone's Bluetooth drop, before a power cut (main.c hangup)
         for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish",
-                     "no_dial_archives", "stream-aac3", "stream_setup", "video_start", "maxtx", "video_hold"):
+                     "no_dial_archives", "stream-aac3", "stream_setup", "video_start", "maxtx", "video_hold",
+                     "bt_sniff"):
             self.assertEqual(cls.get(kind), "key", kind)
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):

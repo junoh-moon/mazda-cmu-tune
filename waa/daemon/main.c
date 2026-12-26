@@ -432,6 +432,7 @@ static void finish(const char *reason, int failed)
     int offered = d.phase == OFFERED, charged = failed && offered && !d.active;
     tune_session_end(reason); /* tune.c: no-op unless this session set them */
     if (d.active) {
+        btsniff_session_end(wpp_now_ms());
         stream_gap_rows(); /* collect completed playback minutes before link_end clears the radio history */
         link_end_reason(reason); /* resources.c: an end that is not an orderly stop gets its last 15 s */
         resource_sample("wireless", SAMPLE_END);
@@ -1024,6 +1025,7 @@ static void observe_activation(const struct receiver *s)
                  ping);
         }
         d.active = 1;
+        btsniff_session_start(now);
         tune_session_start(); /* tune.c: thin-stream TCP for this session */
         d.fallback_due = d.activation_due = 0;
         resource_sample("wireless", SAMPLE_ACTIVE);
@@ -2115,6 +2117,7 @@ static int run(void)
             bus = bus_open(setting("WAA_HMI_BUS", "unix:path=/tmp/dbus_hmi_socket"));
             if (bus && dbus_connection_get_unix_fd(bus, &busfd)) {
                 read_bus = 1;
+                hmi_bus_register(bus);
                 bca_subscribe(bus);
                 next_query = 0;
                 bus_attempts = 0;
@@ -2122,6 +2125,7 @@ static int run(void)
                 bus_close(bus);
                 bus = NULL;
                 busfd = -1;
+                hmi_bus_register(NULL);
                 note("hmi_unavailable attempt=%d", ++bus_attempts);
                 if (bus_attempts >= 12)
                     break;
@@ -2137,8 +2141,11 @@ static int run(void)
                 bus_close(bus);
                 bus = NULL;
                 busfd = -1;
+                hmi_bus_register(NULL);
                 owner[0] = 0;
                 ai.ps = ai.up = 0; /* rows and player statuses may be missed until the bus is back */
+                hmi_state_reset();
+                btsniff_state_lost();
                 next_bus = now + 1000;
                 note("hmi_disconnected");
                 continue;
@@ -2148,13 +2155,15 @@ static int run(void)
                 DBusMessage *m = dbus_connection_pop_message(bus);
                 if (!m)
                     break;
-                int rc = btmusic_message(bus, m) ? 0 : bca_message(m, owner, &e);
+                int rc = bthf_message(m) ? 0 : btmusic_message(bus, m) ? 0 : bca_message(m, owner, &e);
                 dbus_message_unref(m);
                 if (rc < 0) {
                     if (d.phase != IDLE)
                         finish("bca-owner-changed", 1);
                     owner[0] = 0;
                     ai.ps = ai.up = 0; /* a new BCA's music connection is not this one */
+                    hmi_state_reset();
+                    btsniff_state_lost();
                     next_query = 0;
                 } else if (rc > 0) {
                     if (d.signals < UINT_MAX)
@@ -2214,8 +2223,10 @@ static int run(void)
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active) {
-            if (link_second)
+            if (link_second) {
                 calllink_tick(d.record.pid, d.record.born);
+                btsniff_tick(wpp_now_ms());
+            }
             minute_sample("wireless", &d.next_wireless, &until);
         }
         /* The verdict poll runs only while a session is up in an aac start (next_aac is armed at the offer).
@@ -2408,6 +2419,7 @@ static int run(void)
     if (watch >= 0)
         close(watch);
     bus_close(bus);
+    hmi_bus_register(NULL);
     hangup();
     if (d.recovery) {
         int status;

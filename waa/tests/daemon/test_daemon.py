@@ -6301,6 +6301,21 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
                          ["call_link st=0", "call_link st=3 lt=2 ti=12 w=4 lat=12 eff=2 pk=038d role=0 mode=0",
                           "call_link st=0"])
 
+    def test_bthf_call_status_signal_rows_and_privacy(self):
+        """The HMI bus CallStatus signal updates call state and logs only the three integers; the two call
+        number arrays are never copied or logged."""
+        self.use_clock(stepped=True)
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.addCleanup(self.happy(link).close)
+        self.logged("resources sample=active")
+        self.bca_cmd("bthf 0 0 0")
+        self.logged("bthf_call state=0 c1=0 c2=0")
+        self.bca_cmd("bthf 2 1 0")
+        self.logged("bthf_call state=2 c1=1 c2=0")
+        self.assertNotIn("SECRET-CALL", self.log())
+
     def test_wireless_link_rows(self):
         # The car session of 2026-11-22 ran at ~10 fps and its log could not
         # tell a link ceiling from a latency-bound sender or a slow reader.

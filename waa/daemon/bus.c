@@ -1,11 +1,29 @@
+#define _GNU_SOURCE
 #include "daemon.h"
 #include "service.h"
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 
 #define BCA "com.jci.bca"
 #define BCA_PATH "/com/jci/bca"
 #define BTMUSIC "com.jci.btmusic" /* name, path /com/jci/btmusic and interface of the stock jciBTMUSIC */
+
+static DBusConnection *hmi_bus;
+void hmi_bus_register(DBusConnection *c) { hmi_bus = c; }
+int hmi_bus_pending(void)
+{
+    if (!hmi_bus)
+        return 1;
+    if (dbus_connection_get_dispatch_status(hmi_bus) == DBUS_DISPATCH_DATA_REMAINS)
+        return 1;
+    int fd;
+    if (!dbus_connection_get_unix_fd(hmi_bus, &fd) || fd < 0)
+        return 1;
+    struct pollfd p = {fd, POLLIN, 0};
+    int rc = poll(&p, 1, 0);
+    return rc != 0;
+}
 
 DBusMessage *bus_call(DBusConnection *c, DBusMessage *m)
 {
@@ -68,6 +86,56 @@ void bca_subscribe(DBusConnection *c)
                        "type='signal',sender='" BTMUSIC "',path='/com/jci/btmusic',"
                        "interface='" BTMUSIC "',member='StreamingPlayerStatus'",
                        NULL);
+    /* The stock BTHF service's call-state signal: (u state, u call1, u call2, (ay) number1, (ay) number2). */
+    dbus_bus_add_match(c,
+                       "type='signal',interface='com.jci.bthf',member='CallStatus'",
+                       NULL);
+    dbus_bus_add_match(c,
+                       "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+                       "member='NameOwnerChanged',arg0='com.jci.bthf'",
+                       NULL);
+}
+
+/* CallStatus from the stock BTHF service: only the first three integers are read; the two call-number
+   arrays are counted in the signature and never read, logged or stored. A BTHF owner change forgets the
+   call and BCA service history so a new service never inherits an old safe state. */
+int bthf_message(DBusMessage *m)
+{
+    if (dbus_message_has_sender(m, DBUS_SERVICE_DBUS) &&
+        dbus_message_is_signal(m, DBUS_INTERFACE_DBUS, "NameOwnerChanged")) {
+        const char *name, *old, *next;
+        if (dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old,
+                                  DBUS_TYPE_STRING, &next, DBUS_TYPE_INVALID) &&
+            !strcmp(name, "com.jci.bthf")) {
+            btsniff_call_lost();
+            return 1;
+        }
+        return 0;
+    }
+    if (!dbus_message_is_signal(m, "com.jci.bthf", "CallStatus"))
+        return 0;
+    if (dbus_message_has_signature(m, "uuu(ay)(ay)")) {
+        DBusMessageIter it;
+        dbus_uint32_t v[3];
+        if (!dbus_message_iter_init(m, &it)) {
+            btsniff_call_lost();
+            return 1;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_UINT32) {
+                btsniff_call_lost();
+                return 1;
+            }
+            dbus_message_iter_get_basic(&it, &v[i]);
+            if (i < 2)
+                dbus_message_iter_next(&it);
+        }
+        btsniff_bthf(wpp_now_ms(), v[0], v[1], v[2]);
+        return 1;
+    }
+    btsniff_call_lost();
+    note("bthf_call_bad_signal");
+    return 1;
 }
 
 static int bus_owner(DBusConnection *c, const char *svc, char owner[256])
@@ -95,15 +163,16 @@ int bca_owner(DBusConnection *c, char owner[256])
 
 /* StreamingPlayerStatus(u player, u reason) from com.jci.btmusic's owner: 1 stopped, 2 playing, 3 paused
    (car logs: AVRCP play status + 1). The owner is asked again only when another sender speaks. */
+static char music_owner[256];
 int btmusic_message(DBusConnection *c, DBusMessage *m)
 {
-    static char music[256];
     dbus_uint32_t player, reason;
     if (!dbus_message_is_signal(m, BTMUSIC, "StreamingPlayerStatus") ||
         !dbus_message_has_path(m, "/com/jci/btmusic"))
         return 0;
     if (dbus_message_has_signature(m, "uu") &&
-        (dbus_message_has_sender(m, music) || (bus_owner(c, BTMUSIC, music) && dbus_message_has_sender(m, music))) &&
+        (dbus_message_has_sender(m, music_owner) ||
+         (bus_owner(c, BTMUSIC, music_owner) && dbus_message_has_sender(m, music_owner))) &&
         dbus_message_get_args(m, NULL, DBUS_TYPE_UINT32, &player, DBUS_TYPE_UINT32, &reason, DBUS_TYPE_INVALID))
         a2dp_player(player);
     return 1;
@@ -141,6 +210,21 @@ static dbus_int32_t last[4];
 static int handsfree_seen;
 static unsigned tried16;
 static long last16 = -1;
+static struct { dbus_uint32_t v[4]; } seen[24]; /* the latest row of each service */
+static unsigned used;
+
+/* After an HMI disconnect or BCA owner change the change-only caches must not hide identical rows
+   from a new owner/bus. */
+void hmi_state_reset(void)
+{
+    memset(last, 0, sizeof last);
+    handsfree_seen = 0;
+    tried16 = 0;
+    last16 = -1;
+    memset(seen, 0, sizeof seen);
+    used = 0;
+    music_owner[0] = 0;
+}
 
 /* Keep the readiness sample, activation queries and signals on one baseline. */
 void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline)
@@ -160,8 +244,6 @@ void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline)
 
 /* Every service's status, change-only: "never dialed", "dial failed" and
    "phone not on Bluetooth at all" must look different (opus-b F3). */
-static struct { dbus_uint32_t v[4]; } seen[24]; /* the latest row of each service */
-static unsigned used;
 static int aa_drops(const dbus_uint32_t v[4])
 {
     return (v[0] == 4 || v[0] == 6) && v[1] == 3;

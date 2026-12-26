@@ -2105,6 +2105,7 @@ void bca_state(unsigned service, unsigned status)
     for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids; i++)
         if (bca_ids[i] == service)
             bca_status[i] = status;
+    btsniff_bca(wpp_now_ms(), service, status);
 }
 
 static int by_value(const void *a, const void *b)

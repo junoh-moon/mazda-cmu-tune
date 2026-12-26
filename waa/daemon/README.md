@@ -95,7 +95,8 @@ Shim publications, bus traffic, PTY I/O, address changes and worker diagnostics 
 | Stall sampling | A wireless second's inet_diag answer shows no data from the phone for 300 ms or more, or a retransmission timeout running | Every 100 ms, `driver_state` every 500 ms (at most 20 reads), at most 15 s | Look up the receiver connection again; read the firmware's power-save and queue state | Data again, the connection gone, the session's end or the 15 s cap (then none until data flows) |
 | Power-save map | Wireless activation | On existing wakes, at least 500 ms apart (`PS_TICK_MS`) | Read `driver_state` and the `wl12xx` line of `/proc/interrupts` for the link row's `ps2=` | The session's end |
 | Chip statistics | Wireless activation (baseline), each minute row, a stall's start and end | Successful snapshots are reused for up to 1,050 ms; at most 10 successful fresh snapshots from stalls per minute; wholly unreadable attempts are uncounted | Read `fw-statistics/isr_pci_pm`, `rx_fcs_err`, `event_tx_stuck`, `retry_count`, `excessive_retries` for `wlfw` and the stall's `fx=` | The session's end |
-| Voice link (`call_link`) | Wireless activation | On the wireless second | One read of 32 bytes of the Bluetooth stack's memory; one more 2-byte read for a connected link and another only for eSCO. Once per stack process: its `maps`, and a helper process that hashes the stack library | The session's end; for good after one `n/a` row for that stack process |
+| Voice link (`call_link`) | Wireless activation | On the wireless second | One read of 32 bytes of the Bluetooth stack's memory; one more 2-byte read for a connected link and another only for eSCO. Also scans the seven ACL entries' state and single-link role/mode. Once per stack process: its `maps`, and a helper process that hashes the stack library | The session's end; for good after one `n/a` row for that stack process |
+| BT Sniff control (`btsniff.c`) | Wireless activation | On the wireless second | Uses the ACL scan and stock BCA/BTHF state; at most one guarded BDS `SendCommand` (27, 12, 1) per Active hold and one release (0) after a hazard; up to three request attempts per session | Automatic per session; timeout is `sent=unknown` and never resent; all commands rechecked after the service bus opens |
 | AP readiness checkpoint | First observation of this worker's ready marker | Immediately, before dial-time AP status | Sync the readiness timestamp and current dial number to the daemon journal | Once per worker |
 | Live snapshot | Wireless projection activates | First at +60 s, then 60 s after the previous snapshot | Compare current evidence and publish changes | Session end stops live checks |
 | Deferred snapshot | First deferred probe or pre-admission end | 30 s, while idle | Publish the latest deferred event. If a dial is underway, its activation starts the regular live cadence | Any intervening full snapshot consumes the deferred event |
@@ -622,6 +623,41 @@ The places in the stack's context were each filled by the stock handlers under q
 value of its own per field (`waa/tests/daemon/calllink_stack.c`, part of `run_arm.sh`); the list is at the
 top of `calllink.c`.
 
+### Automatic BT Sniff control (`bt_sniff`, `bthf_call`)
+
+`WAA_BT_SNIFF` (default `1`; `0` disables) is a product feature, not a test build. During a wireless
+session the daemon reads the stock Bluetooth stack's seven ACL entries and the single link's role and mode
+from the pinned `libbluego.so` snapshot (see `call_link` above). A phone that stays in Active mode (0) for
+a whole drive has a much higher transmit-expiry rate and more short video gaps than one in Sniff (2).
+
+When the single ACL link stays Active for 60 s, the HFP service has been connected for 180 s, A2DP has been
+closed for 15 s, phone book and messages (PBAP/MAP) are closed, the stock BTHF `CallStatus` has shown
+`0 0 0`, no ACL entry is busy, the voice slot is empty and no hazard occurred in the last 30 s, the daemon
+sends one stock BDS `SendCommand` opcode 27 value 1 (`com.jci.bds`, `/com/jci/bds`, signature `u(ay)`,
+payload `27, 12, 1`). Two Sniff samples within 10 s confirm it. A natural Active wake keeps the
+controller tracking the requested state; if Active persists for another 60 s after a 60 s cooldown, the
+request is repeated (at most three delivered or timed-out requests per session). A refused send (nothing
+was delivered, e.g. a pending HMI message or an unavailable bus) is retried after 60 s and does not
+consume an attempt. A reply timeout is logged as `sent=unknown` and is never resent in that session.
+
+The service bus is opened first; immediately before the message the guard is rechecked against fresh ACL
+memory, unread HMI input (socket or libdbus queue), call state, service state and the hazard window. The
+CallStatus parser reads only the three integer fields; the two call-number arrays are never copied,
+logged or stored. `bthf_call state=<n> c1=<n> c2=<n>` is written on change only.
+
+Safety is fail-closed and remembers transient events between the one-second checks. Any call state, HFP
+departure or reconnect, reopened A2DP/PBAP/MAP profile, HMI bus loss, BCA/BTHF owner change, ACL identity
+or link change, or sample gap over 3 s sets a hazard flag and resets the Active hold; the 30 s safe window
+runs from the last unsafe sample. If Sniff was requested and a hazard appears, the daemon waits for the
+same link to be safe for 30 s and then sends one release (`27, 12, 0`) unless the link has already
+returned to Active after the 10 s confirmation window. A refused release is retried after 60 s (at most
+three); a release whose reply is timed out is logged `sent=unknown` and never repeated. The daemon never
+sends during a call, a busy/voice-occupied ACL, an unknown or stale sample, or on another link's
+identity. A BTHF owner change clears only the call state; an HMI/BCA loss also forgets the change-only
+BCA caches so the services can be observed again. Rows:
+`bt_sniff phase=on|confirmed|fail|restore|off|done|end ...` (key rows). Session end clears the automatic
+controller; the phone's normal Bluetooth power mode remains.
+
 ## Integration values and parked-trial assumptions
 
 | Setting | Default | Readers and purpose |
@@ -632,7 +668,8 @@ top of `calllink.c`.
 | `WAA_AP` | `/data_persist/waa/ap/ap.sh` | Daemon spawns this foreground AP helper, with `lib.sh` alongside |
 | `WAA_AP_IP` | `192.168.53.1` | Expected listener IP on wlan0 and local DNS address (host .1 in the /24). Keep stable within a generation. The joined gate selects loopback for its isolated radio commands. |
 | `WAA_AP_RUN` | `/var/run/waa-ap` | Daemon and AP shell share the volatile journal, child logs and ready/session files. Shell default is `$WAA_VAR_RUN/waa-ap` when that override is set; the native guard receives the resolved directory in argv |
-| `WAA_HMI_BUS` | `unix:path=/tmp/dbus_hmi_socket` | BCA connection |
+| `WAA_HMI_BUS` | `unix:path=/tmp/dbus_hmi_socket` | BCA connection and BTHF call-state signal |
+| `WAA_BT_SNIFF` | `1` | Automatic guarded BDS Sniff control during wireless AA sessions. `0` disables rows and requests |
 | `WAA_PROC` | `/proc` | BDS identity and resource samples |
 | `WAA_WLAN_SYS` | `/sys/class/net/wlan0` | Interface counters, the phy and its coexistence switch |
 | `WAA_DEBUGFS` | `/sys/kernel/debug` | Where a wireless session mounts debugfs when `/proc/mounts` lists none |

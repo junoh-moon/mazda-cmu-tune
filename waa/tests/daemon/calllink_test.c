@@ -131,11 +131,16 @@ static void link_set(long pid, unsigned state, unsigned entry, unsigned type, un
     poke(pid, SLOT + 0x6a, "\xa6\xc1\xc2\xc3", 4);
     poke(pid, ACL + entry * ACL_SIZE + 0x13, "\xa1\xa2\xa3\xa4\xa5\xa6", 6);
     poke8(pid, SLOT + 0x14, state);
+    poke8(pid, ACL + entry * ACL_SIZE + 0x26, state);
 }
 static void acl_set(long pid, unsigned entry, unsigned role, unsigned mode)
 {
     poke8(pid, ACL + entry * ACL_SIZE + 0x1a, role);
     poke8(pid, ACL + entry * ACL_SIZE + 0x1b, mode);
+}
+static void acl_state(long pid, unsigned entry, unsigned state)
+{
+    poke8(pid, ACL + entry * ACL_SIZE + 0x26, state);
 }
 
 static void tick(long pid)
@@ -159,6 +164,56 @@ static void show(void)
 {
     for (int i = 0; i < nrows; i++)
         printf("     row %d: %s\n", i, rows[i]);
+}
+
+/* The ACL view the sniff guard consumes: every connected entry, not only the voice link's. */
+static void acl_case(void)
+{
+    long pid = 1500;
+    struct acl_now a;
+    nrows = 0;
+    process(pid, "good");
+    ready(pid);
+    tick(pid);
+    calllink_acl(&a);
+    CHECK("idle ACL: no link", a.valid && !a.links && !a.busy && a.voice == 0);
+    acl_set(pid, 2, 1, 2);
+    link_set(pid, 3, 2, 2, 12, 2, 12, 2, 0x038d);
+    tick(pid);
+    calllink_acl(&a);
+    CHECK("one connected ACL link: role and mode", a.valid && a.links == 1 && !a.busy && a.role == 1 && a.mode == 2 && a.voice == 3);
+    acl_set(pid, 2, 0, 0);
+    tick(pid);
+    calllink_acl(&a);
+    CHECK("an ACL mode change is seen on the next sample", a.valid && a.links == 1 && a.role == 0 && a.mode == 0);
+    acl_state(pid, 4, 3);
+    acl_set(pid, 4, 0, 0);
+    tick(pid);
+    calllink_acl(&a);
+    CHECK("a second connected ACL link is counted and hides the single-link role/mode",
+          a.valid && a.links == 2 && !a.busy && a.role == -1 && a.mode == -1);
+    acl_state(pid, 4, 2);
+    tick(pid);
+    calllink_acl(&a);
+    CHECK("a pending ACL connection is busy, not a link", a.valid && a.links == 1 && a.busy == 1);
+    acl_state(pid, 4, 0);
+    acl_state(pid, 2, 0);
+    tick(pid);
+    calllink_acl(&a);
+    CHECK("a disconnected link frees the ACL guard", a.valid && a.links == 0 && !a.busy && a.mode == -1 && a.role == -1);
+    link_set(pid, 0, 2, 2, 12, 2, 12, 2, 0x038d);
+    acl_state(pid, 3, 3);
+    acl_set(pid, 3, 9, 0);
+    tick(pid);
+    tick(pid);
+    calllink_acl(&a);
+    CHECK("a bad non-voice single link clears only the ACL snapshot", !a.valid && !(nrows && strstr(rows[nrows - 1], "n/a")));
+    acl_state(pid, 3, 0);
+    link_set(pid, 3, 2, 2, 12, 2, 12, 2, 0x038d);
+    tick(pid);
+    tick(pid);
+    calllink_acl(&a);
+    CHECK("the voice-link log still reads after a bad non-voice role", a.valid && a.links == 1 && a.role == 0 && a.mode == 0);
 }
 
 static void call_case(void)
@@ -351,7 +406,7 @@ static void fields_case(void)
     int fetched = 0;
     for (unsigned i = plain; i < nreads; i++)
         fetched |= reads[i].at - BASE < SLOT + 0x6a && reads[i].at - BASE + (long long)reads[i].n > SLOT + 0x68;
-    CHECK("a plain SCO link's bytes at the interval's place are not fetched", !fetched && nreads - plain == 4);
+    CHECK("a plain SCO link's bytes at the interval's place are not fetched", !fetched && nreads - plain == 18);
     link_set(pid, 3, 6, 2, 1, 0xa5, 12, 2, 0x038d); /* not an eSCO interval: even, window inside it */
     tick(pid);
     tick(pid);
@@ -395,14 +450,14 @@ static void cost_case(void)
     unsigned idle = nreads;
     for (int i = 0; i < 10; i++)
         tick(pid);
-    CHECK("an idle second costs one read", nreads - idle == 10);
+    CHECK("an idle second costs eight reads", nreads - idle == 80);
     acl_set(pid, 0, 0, 0);
     link_set(pid, 3, 0, 2, 12, 2, 12, 2, 0x038d);
     tick(pid);
     unsigned call = nreads;
     for (int i = 0; i < 10; i++)
         tick(pid);
-    CHECK("a second in a call costs three reads", nreads - call == 30);
+    CHECK("a second in a call costs ten reads", nreads - call == 100);
     size_t most = 0;
     int private_bytes = 0;
     for (unsigned i = 0; i < nreads; i++) {
@@ -424,7 +479,7 @@ static void cost_case(void)
     int fetched = 0;
     for (unsigned i = pending; i < nreads; i++)
         fetched |= reads[i].at - BASE < SLOT + 0x6a && reads[i].at - BASE + (long long)reads[i].n > SLOT + 0x68;
-    CHECK("a pending request's bytes at the interval's place are not fetched", !fetched && nreads - pending == 5);
+    CHECK("a pending request's bytes at the interval's place are not fetched", !fetched && nreads - pending == 40);
 }
 
 static int rows_mode(void)
@@ -468,6 +523,7 @@ int main(int argc, char **argv)
         rc = rows_mode();
     else {
         call_case();
+        acl_case();
         unequal_case();
         refused_case("another library", "other", "hash", -1);
         refused_case("unreadable library", "missing", "hash", -1);

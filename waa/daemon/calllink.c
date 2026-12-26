@@ -25,7 +25,11 @@
        Air mode and the packet type in use are not stored by the stack.
      ACL entries = context + 0x2ec, seven of 0x230 bytes
        +0x1a role: 0 the car is central, 1 peripheral    +0x1b mode: 0 active, 2 sniff
+       +0x26 state: 0 idle, 2 connect pending, 3 connected (other nonzero values are busy)
        (+0x13..+0x18 is the peer's address: never fetched)
+
+   Every look also scans the seven entry states and, when one link is connected, its role and mode, so the
+   sniff diagnostic can require a single idle-voice link; the scan reads only +0x1a..+0x1b and +0x26.
 
    Fail safe: the library is used only when the file the stack mapped has the pinned hash below (computed
    once per stack process by a helper process at the lowest priority, about two megabytes) and the load
@@ -75,6 +79,7 @@ static struct {
     int64_t seen_at;
     int have_seen, have_written, odd; /* odd: the previous look held values that cannot be */
     unsigned link_rows;
+    struct acl_now acl;
 } cl = {.fd = -1};
 
 static void helper_stop(void)
@@ -105,6 +110,7 @@ static void off(const char *why)
     cl.fd = -1;
     cl.phase = OFF;
     cl.why = why;
+    cl.acl.valid = 0;
 }
 
 /* The library's first mapping (file offset 0) in the stack's maps: its address and the file's path. */
@@ -183,43 +189,99 @@ static void memory_open(void)
 
 static unsigned u16(const unsigned char *p) { return p[0] | p[1] << 8; }
 
-/* One look: 1 a tuple, 0 values that cannot be, -1 the memory could not be read. */
-static int look(struct tuple *t)
+/* One look: 1 a tuple, 0 values that cannot be, -1 the memory could not be read. The ACL scan reads only
+   state (+0x26) and, for the connected link, role and mode (+0x1a..+0x1b): never the peer address. */
+static int look(struct tuple *t, struct acl_now *a)
 {
-    unsigned char head[HEAD_LEN], two[2];
+    unsigned char head[HEAD_LEN], two[2], st;
     if (!fetch(cl.base + SLOT + HEAD_AT, head, sizeof head))
         return -1;
     *t = (struct tuple){head[0], -1, -1, -1, -1, -1, -1, -1, -1};
+    memset(a, 0, sizeof *a);
+    a->role = a->mode = a->slot = -1;
+    a->valid = 1;
+    a->voice = head[0];
     if (t->state > 15)
         return 0;
-    if (t->state != CONNECTED)
-        return 1;
-    unsigned handle = u16(head + 0x16 - HEAD_AT);
-    unsigned long long entry = u16(head + 0x18 - HEAD_AT) | (unsigned long long)u16(head + 0x1a - HEAD_AT) << 16;
-    unsigned long long table = cl.base + ACL;
-    t->type = head[0x1c - HEAD_AT];
-    t->latency = (int)u16(head + 0x2c - HEAD_AT);
-    t->effort = head[0x30 - HEAD_AT];
-    t->packets = (int)u16(head + 0x32 - HEAD_AT);
-    if (handle > 0x0eff || t->type > ESCO || entry < table || entry >= table + ACL_ENTRIES * ACL_SIZE ||
-        (entry - table) % ACL_SIZE)
-        return 0;
-    if (!fetch(entry + ROLE_AT, two, sizeof two))
-        return -1;
-    t->role = two[0];
-    t->mode = two[1];
-    if (t->role > 1 || t->mode > 3)
-        return 0;
-    if (t->type == ESCO) {
-        if (!fetch(cl.base + SLOT + PACE_AT, two, sizeof two))
+    int links = 0, busy = 0, single = -1;
+    for (unsigned i = 0; i < ACL_ENTRIES; i++) {
+        if (!fetch(cl.base + ACL + i * ACL_SIZE + 0x26, &st, 1))
             return -1;
-        /* an eSCO interval is an even number of slots and the window lies inside it; anything else is
-           not what the event carried and is left out */
-        if (two[0] >= 2 && !(two[0] & 1) && !(two[1] & 1) && two[1] <= two[0]) {
-            t->interval = two[0];
-            t->window = two[1];
+        if (st == CONNECTED)
+            links++, single = (int)i;
+        else if (st)
+            busy++;
+    }
+    a->links = links;
+    a->busy = busy;
+    unsigned long long entry = 0;
+    int voice_entry = -1;
+    if (t->state == CONNECTED) {
+        unsigned handle = u16(head + 0x16 - HEAD_AT);
+        entry = u16(head + 0x18 - HEAD_AT) | (unsigned long long)u16(head + 0x1a - HEAD_AT) << 16;
+        unsigned long long table = cl.base + ACL;
+        t->type = head[0x1c - HEAD_AT];
+        t->latency = (int)u16(head + 0x2c - HEAD_AT);
+        t->effort = head[0x30 - HEAD_AT];
+        t->packets = (int)u16(head + 0x32 - HEAD_AT);
+        if (handle > 0x0eff || t->type > ESCO || entry < table || entry >= table + ACL_ENTRIES * ACL_SIZE ||
+            (entry - table) % ACL_SIZE)
+            return 0;
+        voice_entry = (int)((entry - table) / ACL_SIZE);
+        if (!fetch(entry + ROLE_AT, two, sizeof two))
+            return -1;
+        t->role = two[0];
+        t->mode = two[1];
+        if (t->role > 1 || t->mode > 3)
+            return 0;
+        if (t->type == ESCO) {
+            if (!fetch(cl.base + SLOT + PACE_AT, two, sizeof two))
+                return -1;
+            /* an eSCO interval is an even number of slots and the window lies inside it; anything else is
+               not what the event carried and is left out */
+            if (two[0] >= 2 && !(two[0] & 1) && !(two[1] & 1) && two[1] <= two[0]) {
+                t->interval = two[0];
+                t->window = two[1];
+            }
         }
     }
+    if (links == 1) {
+        a->slot = single;
+        if (single == voice_entry) {
+            a->role = t->role;
+            a->mode = t->mode;
+        } else {
+            if (!fetch(cl.base + ACL + (unsigned)single * ACL_SIZE + ROLE_AT, two, sizeof two))
+                return -1;
+            if (two[0] > 1 || two[1] > 3) {
+                /* A bad non-voice entry invalidates only the ACL snapshot, never the voice-link log. */
+                a->valid = 0;
+            } else {
+                a->role = two[0];
+                a->mode = two[1];
+            }
+        }
+    }
+    return 1;
+}
+
+void calllink_acl(struct acl_now *out)
+{
+    *out = cl.acl;
+}
+
+int calllink_acl_fresh(struct acl_now *out)
+{
+    if (cl.phase != READ || cl.fd < 0)
+        return 0;
+    struct tuple t;
+    struct acl_now a;
+    if (look(&t, &a) <= 0 || !a.valid)
+        return 0;
+    a.pid = cl.pid;
+    a.born = cl.born;
+    a.at = wpp_now_ms();
+    *out = a;
     return 1;
 }
 
@@ -260,17 +322,26 @@ void calllink_tick(long pid, unsigned long long born)
     }
     if (cl.phase == READ) {
         struct tuple t;
+        struct acl_now a;
         int64_t now = wpp_now_ms();
-        int got = look(&t);
+        int got = look(&t, &a);
         if (got < 0)
             off("read");
         else if (!got) {
+            cl.acl.valid = 0;
             if (cl.odd && now - cl.seen_at <= CONFIRM_MS)
                 off("range");
             cl.odd = 1;
             cl.have_seen = 0;
             cl.seen_at = now;
         } else {
+            a.pid = cl.pid;
+            a.born = cl.born;
+            a.at = now;
+            if (a.valid)
+                cl.acl = a;
+            else
+                cl.acl.valid = 0;
             int same = !cl.odd && cl.have_seen && now - cl.seen_at <= CONFIRM_MS && !memcmp(&t, &cl.seen, sizeof t);
             cl.odd = 0;
             cl.seen = t;

@@ -97,8 +97,8 @@ void bca_subscribe(DBusConnection *c)
 }
 
 /* CallStatus from the stock BTHF service: only the first three integers are read; the two call-number
-   arrays are counted in the signature and never read, logged or stored. A BTHF owner change forgets the
-   call and BCA service history so a new service never inherits an old safe state. */
+   arrays are counted in the signature and never read, logged or stored. A BTHF owner change or malformed
+   signal clears the call state only; BCA service state is handled by HMI/BCA loss separately. */
 int bthf_message(DBusMessage *m)
 {
     if (dbus_message_has_sender(m, DBUS_SERVICE_DBUS) &&

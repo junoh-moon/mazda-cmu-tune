@@ -367,11 +367,9 @@ void btsniff_tick(long long now)
         break;
 
     case P_RESTORE:
-        if (now < s.off_retry_at)
-            break;
         if (!fresh)
             break; /* keep waiting for a fresh ACL sample of the same link */
-        if (a.pid != s.req_pid || a.born != s.req_born ||
+        if (a.links == 0 || a.pid != s.req_pid || a.born != s.req_born ||
             (a.links == 1 && a.slot != s.req_slot)) {
             note("bt_sniff phase=done reason=link");
             s.phase = P_IDLE;
@@ -379,6 +377,8 @@ void btsniff_tick(long long now)
             s.active_since = 0;
             break;
         }
+        if (now < s.off_retry_at)
+            break;
         if (a.links != 1 || a.busy || a.voice != 0 || a.role < 0)
             break; /* the same link is in a call, busy or transient: wait, never abandon */
         if (a.mode == 0) {

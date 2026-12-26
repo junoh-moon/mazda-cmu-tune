@@ -170,12 +170,12 @@ static void happy_case(void)
 
 static void block_case(void)
 {
-    setup_full(200000, 200000);
-    btsniff_state_lost();
-    btsniff_bca(base - 1000, 1, 3);
-    btsniff_bca(base - 1000, 2, 6);
-    btsniff_bca(base - 1000, 4, 6);
-    btsniff_bca(base - 1000, 6, 7);
+    fresh();
+    btsniff_bca(base - 200000, 1, 3);
+    btsniff_bca(base - 200000, 2, 6);
+    btsniff_bca(base - 200000, 4, 6);
+    btsniff_bca(base - 200000, 6, 7);
+    btsniff_session_start(base);
     CHECK("no BTHF CallStatus ever seen blocks", run_to_on(80000) == 0 && nreq == 0);
 
     setup_full(200000, 200000);
@@ -510,6 +510,49 @@ static void call_lost_preserves_services_case(void)
     CHECK("BTHF loss keeps BCA service state and releases later", nreq == 2 && reqs[1] == 0);
 }
 
+static void link_loss_restore_case(void)
+{
+    setup_full(200000, 200000);
+    long long t = make_on();
+    btsniff_bthf(t + 1000, 2, 1, 0);
+    btsniff_bthf(t + 1300, 0, 0, 0);
+    for (long long u = t + 2000; u <= t + 22000; u += 1000) {
+        set_acl(u, 0, 0, 0, 0, 0); /* the old link is gone for 20 s */
+        tick_at(u);
+    }
+    CHECK("link disappearance ends restore without a command", has("bt_sniff phase=done reason=link") && nreq == 1);
+    for (long long u = t + 23000; u <= t + 120000; u += 1000) {
+        set_acl(u, 0, 2, 1, 0, 0); /* a new link reuses the same slot */
+        tick_at(u);
+    }
+    CHECK("a new link in the same slot is never sent a release", nreq == 1);
+}
+
+static void link_loss_during_retry_case(void)
+{
+    setup_full(200000, 200000);
+    long long t = make_on();
+    btsniff_bthf(t + 1000, 2, 1, 0);
+    btsniff_bthf(t + 1300, 0, 0, 0);
+    for (long long u = t + 2000; u < t + 31000; u += 1000) {
+        set_acl(u, 0, 2, 1, 0, 0);
+        tick_at(u);
+    }
+    hmi_pending = 1;
+    set_acl(t + 31000, 0, 2, 1, 0, 0);
+    tick_at(t + 31000);
+    hmi_pending = 0;
+    CHECK("refused release waits for retry", nreq == 1 && has("bt_sniff phase=fail reason=off-not-sent"));
+    set_acl(t + 32000, 0, 0, 0, 0, 0);
+    tick_at(t + 32000);
+    CHECK("link loss during retry wait ends restore", has("bt_sniff phase=done reason=link"));
+    for (long long u = t + 33000; u <= t + 120000; u += 1000) {
+        set_acl(u, 0, 2, 1, 0, 0); /* new link in the same slot */
+        tick_at(u);
+    }
+    CHECK("no release reaches a replacement link after retry wait", nreq == 1);
+}
+
 static void disabled_case(void)
 {
     fresh();
@@ -542,6 +585,8 @@ int main(void)
     refused_on_attempts_case();
     late_mode_restore_case();
     call_lost_preserves_services_case();
+    link_loss_restore_case();
+    link_loss_during_retry_case();
     disabled_case();
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

@@ -324,8 +324,8 @@ int log_key_row(const char *message)
                                         "radio_identity", "radio_arm_selector_timeout",
                                         /* the chip's AP failure limit raised for the session, or why not */
                                         "maxtx",
-                                        /* automatic BT Sniff control decisions */
-                                        "bt_sniff"};
+                                        /* automatic BT Sniff control decisions and state */
+                                        "bt_sniff", "bt_state"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)

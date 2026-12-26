@@ -62,10 +62,24 @@ static int has(const char *s)
             return 1;
     return 0;
 }
+static int count_has(const char *s)
+{
+    int n = 0;
+    for (int i = 0; i < nrows; i++)
+        if (strstr(rows[i], s))
+            n++;
+    return n;
+}
 static void set_acl(long long t, int role, int mode, int links, int busy, int voice)
 {
     acl = (struct acl_now){1, links, busy, links == 1 ? 2 : -1, role, mode, voice, 77, 88, t};
 }
+static void set_acl_id(long long t, int pid, unsigned long long born, int slot, int role, int mode)
+{
+    acl = (struct acl_now){1, 1, 0, slot, role, mode, 0, pid, born, t};
+}
+static void bus_open_4s(void) { g_now += 4100; acl.at = g_now; }
+static void mutate_to_active(void) { acl.mode = 0; acl.at = g_now; }
 static void tick_at(long long t)
 {
     g_now = t;
@@ -553,6 +567,123 @@ static void link_loss_during_retry_case(void)
     CHECK("no release reaches a replacement link after retry wait", nreq == 1);
 }
 
+static void identity_hold_case(void)
+{
+    setup_full(200000, 200000);
+    long long req = 0;
+    for (long long u = base + 1000; u <= base + 59000; u += 1000) {
+        set_acl_id(u, 77, 88, 2, 0, 0);
+        tick_at(u);
+    }
+    for (long long u = base + 60000; u <= base + 130000; u += 1000) {
+        set_acl_id(u, 77, 88, 3, 0, 0); /* the same stack and birth, a different slot */
+        tick_at(u);
+        if (nreq) { req = u; break; }
+    }
+    CHECK("a slot change before the first request starts a new Active hold", req == base + 120000 && nreq == 1);
+
+    setup_full(200000, 200000);
+    req = 0;
+    for (long long u = base + 1000; u <= base + 59000; u += 1000) {
+        set_acl_id(u, 77, 88, 2, 0, 0);
+        tick_at(u);
+    }
+    for (long long u = base + 60000; u <= base + 130000; u += 1000) {
+        set_acl_id(u, 78, 88, 2, 0, 0); /* a new stack process */
+        tick_at(u);
+        if (nreq) { req = u; break; }
+    }
+    CHECK("a process change before the first request starts a new Active hold", req == base + 120000 && nreq == 1);
+
+    setup_full(200000, 200000);
+    req = 0;
+    for (long long u = base + 1000; u <= base + 59000; u += 1000) {
+        set_acl_id(u, 77, 88, 2, 0, 0);
+        tick_at(u);
+    }
+    set_acl_id(base + 60000, 77, 88, 2, 0, 0);
+    acl.links = 0; acl.slot = -1; tick_at(base + 60000);
+    for (long long u = base + 61000; u <= base + 130000; u += 1000) {
+        set_acl_id(u, 77, 88, 2, 0, 0); /* same pid, birth and slot after link loss */
+        tick_at(u);
+        if (nreq) { req = u; break; }
+    }
+    CHECK("a replacement link in the same slot cannot inherit the old hold", req == base + 121000 && nreq == 1);
+}
+
+static void bus_gap_guard_case(void)
+{
+    setup_full(200000, 200000);
+    for (long long u = base + 1000; u <= base + 60000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0);
+        tick_at(u);
+    }
+    set_acl(base + 61000, 0, 0, 1, 0, 0);
+    before_guard = bus_open_4s;
+    tick_at(base + 61000);
+    CHECK("a >3 s sample gap while the bus opens refuses the request", ncalls == 1 && nreq == 0 &&
+          has("bt_sniff phase=fail reason=on-not-sent"));
+}
+
+static void confirm_timeout_case(void)
+{
+    setup_full(200000, 200000);
+    long long t = run_to_on(70000);
+    CHECK("request before the confirmation timeout test", t == base + 61000 && nreq == 1);
+    set_acl(t + 1000, 0, 2, 1, 0, 0);
+    tick_at(t + 1000);
+    for (long long u = t + 2000; u <= t + 10000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0); /* one Sniff sample, then Active, without a sample gap */
+        tick_at(u);
+    }
+    set_acl(t + 11000, 0, 2, 1, 0, 0); /* second Sniff sample after the 10 s window */
+    tick_at(t + 11000);
+    CHECK("a second Sniff sample after 10 s fails instead of confirming",
+          has("bt_sniff phase=confirmed") == 0 && has("bt_sniff phase=fail reason=no-mode") && nreq == 1);
+}
+
+static void active_release_guard_case(void)
+{
+    setup_full(200000, 200000);
+    long long t = make_on();
+    btsniff_bthf(t + 1000, 2, 1, 0);
+    btsniff_bthf(t + 1300, 0, 0, 0);
+    for (long long u = t + 2000; u < t + 31000; u += 1000) {
+        set_acl(u, 0, 2, 1, 0, 0);
+        tick_at(u);
+    }
+    CHECK("restore is pending before the mode-change guard", nreq == 1 && has("bt_sniff phase=restore reason=guard"));
+    set_acl(t + 31000, 0, 2, 1, 0, 0);
+    before_guard = mutate_to_active;
+    tick_at(t + 31000); /* link became mode 0 while the bus opened */
+    CHECK("an Active link at send time receives no release", nreq == 1 && ncalls == 2 &&
+          has("bt_sniff phase=fail reason=off-not-sent"));
+}
+
+static void state_row_case(void)
+{
+    fresh();
+    setup_full(200000, 200000);
+    for (long long t = base + 1000; t <= base + 65000; t += 1000) {
+        set_acl(t, 0, 2, 1, 0, 0);
+        tick_at(t);
+    }
+    CHECK("idle state row names the mode block and BTHF observation",
+          has("bt_state mode=2") && has("block=mode") && has("call_seen=1") && has("call=0/0/0"));
+    CHECK("idle state row repeats once a minute while unchanged", count_has("bt_state ") >= 2);
+
+    fresh();
+    btsniff_bca(base - 200000, 1, 3);
+    btsniff_bca(base - 200000, 2, 6);
+    btsniff_bca(base - 200000, 4, 6);
+    btsniff_bca(base - 200000, 6, 7);
+    btsniff_session_start(base);
+    set_acl(base + 1000, 0, 0, 1, 0, 0);
+    tick_at(base + 1000);
+    CHECK("state row tells a missing BTHF CallStatus from a mode block",
+          has("bt_state mode=0") && has("call_seen=0") && has("block=call-unknown"));
+}
+
 static void disabled_case(void)
 {
     fresh();
@@ -587,6 +718,11 @@ int main(void)
     call_lost_preserves_services_case();
     link_loss_restore_case();
     link_loss_during_retry_case();
+    identity_hold_case();
+    bus_gap_guard_case();
+    confirm_timeout_case();
+    active_release_guard_case();
+    state_row_case();
     disabled_case();
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

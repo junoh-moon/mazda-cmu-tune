@@ -1000,7 +1000,7 @@ class Storage(unittest.TestCase):
         # video_hold: the session's video summary at the phone's Bluetooth drop, before a power cut (main.c hangup)
         for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish",
                      "no_dial_archives", "stream-aac3", "stream_setup", "video_start", "maxtx", "video_hold",
-                     "bt_sniff"):
+                     "bt_sniff", "bt_state"):
             self.assertEqual(cls.get(kind), "key", kind)
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):

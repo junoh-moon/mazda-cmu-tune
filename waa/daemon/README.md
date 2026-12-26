@@ -634,29 +634,38 @@ When the single ACL link stays Active for 60 s, the HFP service has been connect
 closed for 15 s, phone book and messages (PBAP/MAP) are closed, the stock BTHF `CallStatus` has shown
 `0 0 0`, no ACL entry is busy, the voice slot is empty and no hazard occurred in the last 30 s, the daemon
 sends one stock BDS `SendCommand` opcode 27 value 1 (`com.jci.bds`, `/com/jci/bds`, signature `u(ay)`,
-payload `27, 12, 1`). Two Sniff samples within 10 s confirm it. A natural Active wake keeps the
-controller tracking the requested state; if Active persists for another 60 s after a 60 s cooldown, the
-request is repeated (at most three delivered or timed-out requests per session). A refused send (nothing
-was delivered, e.g. a pending HMI message or an unavailable bus) is retried after 60 s and does not
-consume an attempt. A reply timeout is logged as `sent=unknown` and is never resent in that session.
+payload `27, 12, 1`). Two Sniff samples arriving within 10 s confirm it; the timeout is checked before a
+late second sample is adopted. A natural Active wake keeps the controller tracking the requested state;
+if Active persists for another 60 s after a 60 s cooldown, the request is repeated (at most three
+delivered or timed-out requests per session). A refused send (nothing was delivered, e.g. a pending HMI
+message or an unavailable bus) is retried after 60 s and does not consume an attempt. A reply timeout is
+logged as `sent=unknown` and is never resent in that session.
 
 The service bus is opened first; immediately before the message the guard is rechecked against fresh ACL
-memory, unread HMI input (socket or libdbus queue), call state, service state and the hazard window. The
-CallStatus parser reads only the three integer fields; the two call-number arrays are never copied,
-logged or stored. `bthf_call state=<n> c1=<n> c2=<n>` is written on change only.
+memory, unread HMI input (socket or libdbus queue), call state, service state, the regular sample gap
+(more than 3 s since the tick), the same link identity and the hazard window. A release is sent only when
+the freshly checked mode is Sniff (2), never when the link has already become Active. The CallStatus
+parser reads only the three integer fields; the two call-number arrays are never copied, logged or stored.
+`bthf_call state=<n> c1=<n> c2=<n>` is written on change only.
 
 Safety is fail-closed and remembers transient events between the one-second checks. Any call state, HFP
 departure or reconnect, reopened A2DP/PBAP/MAP profile, HMI bus loss, BCA/BTHF owner change, ACL identity
 or link change, or sample gap over 3 s sets a hazard flag and resets the Active hold; the 30 s safe window
-runs from the last unsafe sample. If Sniff was requested and a hazard appears, the daemon waits for the
-same link to be safe for 30 s and then sends one release (`27, 12, 0`) unless the link has already
-returned to Active after the 10 s confirmation window. A refused release is retried after 60 s (at most
-three); a release whose reply is timed out is logged `sent=unknown` and never repeated. The daemon never
-sends during a call, a busy/voice-occupied ACL, an unknown or stale sample, or on another link's
-identity. A BTHF owner change clears only the call state; an HMI/BCA loss also forgets the change-only
-BCA caches so the services can be observed again. Rows:
-`bt_sniff phase=on|confirmed|fail|restore|off|done|end ...` (key rows). Session end clears the automatic
-controller; the phone's normal Bluetooth power mode remains.
+runs from the last unsafe sample. The link identity (process, birth time, slot) is fixed at the first
+valid Active sample, and a change or a link that disappeared and reused the same slot starts a new Active
+hold. If Sniff was requested and a hazard appears, the daemon waits for the same link to be safe for 30 s
+and then sends one release (`27, 12, 0`) unless the link has already returned to Active after the 10 s
+confirmation window. A refused release is retried after 60 s (at most three); a release whose reply is
+timed out is logged `sent=unknown` and never repeated. The daemon never sends during a call, a
+busy/voice-occupied ACL, an unknown or stale sample, or on another link's identity. A BTHF owner change
+clears only the call state; an HMI/BCA loss also forgets the change-only BCA caches so the services can
+be observed again. Rows: `bt_sniff phase=on|confirmed|fail|restore|off|done|end ...` and
+`bt_state mode=<m> active_ms=... hfp=... call_seen=... hazard_ms=... block=<reason> phase=<n>` (key
+rows). `bt_state` is written when its state signature changes (at most 30 change rows a minute) and at
+least once every 60 s; `block` names the first unsatisfied condition (`no-acl`, `links`, `busy`, `voice`,
+`role`, `mode`, `call-unknown`, `call`, `hazard`, `profiles`, `services`, `active`, `hold`, `retry`,
+`done`, `attempts`, `ready`, or the control phase `confirm`/`on`/`restore`). Session end clears the
+automatic controller; the phone's normal Bluetooth power mode remains.
 
 ## Integration values and parked-trial assumptions
 

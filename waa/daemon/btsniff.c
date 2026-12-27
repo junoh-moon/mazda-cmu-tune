@@ -445,7 +445,6 @@ void btsniff_tick(long long now)
         if (!fresh || a.links != 1 || a.busy || a.voice != 0 || a.role < 0 || a.mode > 2 || !same_link(&a) ||
             !bthf_safe() || !hazard_clear(now)) {
             note("bt_sniff phase=fail reason=guard");
-            s.failures++;
             s.phase = P_RESTORE;
             s.phase_at = now;
             s.off_retry_at = 0;

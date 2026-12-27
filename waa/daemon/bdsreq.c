@@ -16,19 +16,12 @@ long long bds_req_sent_at(void)
     return last_sent_at;
 }
 
-static int service_bus_pending(DBusConnection *c)
-{
-    return dbus_connection_get_dispatch_status(c) == DBUS_DISPATCH_DATA_REMAINS ||
-           dbus_connection_has_messages_to_send(c);
-}
-
 int bds_req_sniff(int on, int (*guard)(void *), void *ctx)
 {
     DBusConnection *c = bus_open(setting("WAA_SERVICE_BUS", "unix:path=/tmp/dbus_service_socket"));
     if (!c)
         return BDS_SNIFF_NOT_SENT;
-    if (!dbus_connection_get_is_connected(c) || service_bus_pending(c) || !guard || !guard(ctx) ||
-        !dbus_connection_get_is_connected(c) || service_bus_pending(c)) {
+    if (!dbus_connection_get_is_connected(c) || !guard || !guard(ctx) || !dbus_connection_get_is_connected(c)) {
         bus_close(c);
         return BDS_SNIFF_NOT_SENT;
     }

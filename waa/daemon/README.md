@@ -640,14 +640,13 @@ second sample is adopted. After a confirmed Sniff is woken back to Active, the c
 re-requests after 6 s of Active (not the initial 60 s hold), with at least 30 s between successful
 requests. There is no total request cap: only three consecutive unconfirmed requests stop the controller
 for that session, and a confirmation resets that failure count. A refused send (nothing was delivered,
-e.g. a pending HMI/service-bus message or an unavailable bus) is retried after 60 s and does not consume
-an attempt.
+e.g. a pending HMI message or an unavailable bus) is retried after 60 s and does not consume an
+attempt.
 A reply timeout is logged as `sent=unknown` and is never resent in that session.
 
 The service bus is opened first; immediately before the message the guard is rechecked against fresh ACL
-memory, unread HMI input (socket or libdbus queue), pending service-bus input or output, call state,
-service state, the regular sample gap (more than 3 s since the tick), the same link identity and the
-hazard window. A release is sent only when
+memory, unread HMI input (socket or libdbus queue), call state, service state, the regular sample gap
+(more than 3 s since the tick), the same link identity and the hazard window. A release is sent only when
 the freshly checked mode is Sniff (2), never when the link has already become Active. The CallStatus
 parser reads only the three integer fields; the two call-number arrays are never copied, logged or stored.
 `bthf_call state=<n> c1=<n> c2=<n>` is written on change only.

@@ -103,7 +103,7 @@ $(BUILD)/test_btsniff: daemon/btsniff.c tests/daemon/btsniff_test.c $(DAEMON_HEA
 $(BUILD)/test_bdsreq: daemon/bdsreq.c tests/daemon/bdsreq_test.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -Idaemon tests/daemon/bdsreq_test.c daemon/bdsreq.c \
-	    -Wl,--wrap=bus_open,--wrap=bus_close,--wrap=dbus_connection_get_is_connected,--wrap=dbus_connection_send_with_reply_and_block,--wrap=dbus_connection_get_dispatch_status,--wrap=dbus_connection_has_messages_to_send $(DBUS_LIBS) -o $@
+	    -Wl,--wrap=bus_open,--wrap=bus_close,--wrap=dbus_connection_get_is_connected,--wrap=dbus_connection_send_with_reply_and_block $(DBUS_LIBS) -o $@
 .PHONY: test-bdsreq
 test-bdsreq: $(BUILD)/test_bdsreq
 	./$(BUILD)/test_bdsreq

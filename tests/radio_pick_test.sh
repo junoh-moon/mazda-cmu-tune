@@ -447,6 +447,12 @@ if [ -z "${TEST_SHELL:-}" ]; then
     for ignition in 1 2 3; do
         boot "$ignition"
         CMUTUNE_ROOT=$F "$T/carsh" "$W" > "$T/out" 2>&1; echo $? > "$T/rc"
+        # The proof is written by a background child on exit; on a real car the next ignition is later.
+        proof_boot=$(rec boot)
+        for _ in $(seq 1 50); do
+            [ "$(cat "${ST%/*}/start-ready" 2>/dev/null)" = "boot=$proof_boot" ] && break
+            sleep 0.1
+        done
         check "PRoot stock BusyBox: legacy tim boot $ignition uses stock at SDIO" \
             'ready && [ "$(cat "$F/sdio-image")" = image-stock ] && [ "$(rec fw)" = stock ] && said | grep -q "fw=stock"' \
             'trace; said; cat "$T/out"'

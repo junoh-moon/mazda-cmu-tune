@@ -10,10 +10,12 @@ static int passed, failed;
 #define CHECK(name, cond) do { if (cond) { passed++; printf("ok   %s\n", name); } \
     else { failed++; printf("FAIL %s (line %d)\n", name, __LINE__); } } while (0)
 
-static int bus_open_ok = 1, connected = 1, reply_mode = 1, guard_result = 1;
+static int bus_open_ok = 1, connected = 1, reply_mode = 1, guard_result = 1, pending_in, pending_out;
 static int guard_calls, send_calls, bad, bus_was_open;
 static unsigned want_value;
+static int64_t now_ms = 1000;
 const char *setting(const char *name, const char *fallback) { (void)name; return fallback; }
+int64_t wpp_now_ms(void) { return now_ms; }
 
 DBusConnection *__wrap_bus_open(const char *address)
 {
@@ -29,6 +31,18 @@ int __wrap_dbus_connection_get_is_connected(DBusConnection *c)
     if (c != (DBusConnection *)1)
         bad++;
     return connected;
+}
+DBusDispatchStatus __wrap_dbus_connection_get_dispatch_status(DBusConnection *c)
+{
+    if (c != (DBusConnection *)1)
+        bad++;
+    return pending_in ? DBUS_DISPATCH_DATA_REMAINS : DBUS_DISPATCH_COMPLETE;
+}
+dbus_bool_t __wrap_dbus_connection_has_messages_to_send(DBusConnection *c)
+{
+    if (c != (DBusConnection *)1)
+        bad++;
+    return pending_out;
 }
 static int guard(void *ctx)
 {
@@ -93,6 +107,7 @@ static void reset(void)
     bus_open_ok = connected = 1;
     reply_mode = 1;
     guard_result = 1;
+    pending_in = pending_out = 0;
     guard_calls = send_calls = bad = bus_was_open = 0;
     want_value = 1;
 }
@@ -100,18 +115,23 @@ static void reset(void)
 int main(void)
 {
     void *ctx = (void *)0x1234;
+    CHECK("no send timestamp before the first attempt", bds_req_sent_at() == 0);
     reset();
+    now_ms = 4321;
     want_value = 1;
     CHECK("on sends one request after the guard",
           bds_req_sniff(1, guard, ctx) == BDS_SNIFF_REPLIED && guard_calls == 1 && send_calls == 1 && bad == 0);
+    CHECK("the attempted send time is exposed for the confirmation clock", bds_req_sent_at() == 4321);
     reset();
     want_value = 0;
     CHECK("off sends one request after the guard",
           bds_req_sniff(0, guard, ctx) == BDS_SNIFF_REPLIED && guard_calls == 1 && send_calls == 1 && bad == 0);
     reset();
+    now_ms = 5000;
     guard_result = 0;
     CHECK("a failed execution-time guard sends nothing",
-          bds_req_sniff(1, guard, ctx) == BDS_SNIFF_NOT_SENT && guard_calls == 1 && send_calls == 0 && bad == 0);
+          bds_req_sniff(1, guard, ctx) == BDS_SNIFF_NOT_SENT && guard_calls == 1 && send_calls == 0 && bad == 0 &&
+          bds_req_sent_at() == 4321);
     reset();
     connected = 0;
     CHECK("a disconnected bus sends nothing",
@@ -132,6 +152,14 @@ int main(void)
     reply_mode = 3;
     CHECK("a service-unknown error proves non-delivery",
           bds_req_sniff(1, guard, ctx) == BDS_SNIFF_NOT_SENT && send_calls == 1 && bad == 0);
+    reset();
+    pending_in = 1;
+    CHECK("unread service-bus input refuses the send before the guard",
+          bds_req_sniff(1, guard, ctx) == BDS_SNIFF_NOT_SENT && guard_calls == 0 && send_calls == 0 && bad == 0);
+    reset();
+    pending_out = 1;
+    CHECK("queued service-bus output refuses the send before the guard",
+          bds_req_sniff(1, guard, ctx) == BDS_SNIFF_NOT_SENT && guard_calls == 0 && send_calls == 0 && bad == 0);
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

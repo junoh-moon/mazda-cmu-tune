@@ -634,16 +634,20 @@ When the single ACL link stays Active for 60 s, the HFP service has been connect
 closed for 15 s, phone book and messages (PBAP/MAP) are closed, the stock BTHF `CallStatus` has shown
 `0 0 0`, no ACL entry is busy, the voice slot is empty and no hazard occurred in the last 30 s, the daemon
 sends one stock BDS `SendCommand` opcode 27 value 1 (`com.jci.bds`, `/com/jci/bds`, signature `u(ay)`,
-payload `27, 12, 1`). Two Sniff samples arriving within 10 s confirm it; the timeout is checked before a
-late second sample is adopted. A natural Active wake keeps the controller tracking the requested state;
-if Active persists for another 60 s after a 60 s cooldown, the request is repeated (at most three
-delivered or timed-out requests per session). A refused send (nothing was delivered, e.g. a pending HMI
-message or an unavailable bus) is retried after 60 s and does not consume an attempt. A reply timeout is
-logged as `sent=unknown` and is never resent in that session.
+payload `27, 12, 1`). Two distinct fresh ACL observations of Sniff arriving within 10 s of the actual send
+time confirm it (the same cached sample is not counted twice); the timeout is checked before a late
+second sample is adopted. After a confirmed Sniff is woken back to Active, the controller
+re-requests after 6 s of Active (not the initial 60 s hold), with at least 30 s between successful
+requests. There is no total request cap: only three consecutive unconfirmed requests stop the controller
+for that session, and a confirmation resets that failure count. A refused send (nothing was delivered,
+e.g. a pending HMI/service-bus message or an unavailable bus) is retried after 60 s and does not consume
+an attempt.
+A reply timeout is logged as `sent=unknown` and is never resent in that session.
 
 The service bus is opened first; immediately before the message the guard is rechecked against fresh ACL
-memory, unread HMI input (socket or libdbus queue), call state, service state, the regular sample gap
-(more than 3 s since the tick), the same link identity and the hazard window. A release is sent only when
+memory, unread HMI input (socket or libdbus queue), pending service-bus input or output, call state,
+service state, the regular sample gap (more than 3 s since the tick), the same link identity and the
+hazard window. A release is sent only when
 the freshly checked mode is Sniff (2), never when the link has already become Active. The CallStatus
 parser reads only the three integer fields; the two call-number arrays are never copied, logged or stored.
 `bthf_call state=<n> c1=<n> c2=<n>` is written on change only.
@@ -662,10 +666,11 @@ clears only the call state; an HMI/BCA loss also forgets the change-only BCA cac
 be observed again. Rows: `bt_sniff phase=on|confirmed|fail|restore|off|done|end ...` and
 `bt_state mode=<m> active_ms=... hfp=... call_seen=... hazard_ms=... block=<reason> phase=<n>` (key
 rows). `bt_state` is written when its state signature changes (at most 30 change rows a minute) and at
-least once every 60 s; `block` names the first unsatisfied condition (`no-acl`, `links`, `busy`, `voice`,
-`role`, `mode`, `call-unknown`, `call`, `hazard`, `profiles`, `services`, `active`, `hold`, `retry`,
-`done`, `attempts`, `ready`, or the control phase `confirm`/`on`/`restore`). Session end clears the
-automatic controller; the phone's normal Bluetooth power mode remains.
+least once every 60 s, including after the controller has stopped; `block` names the first unsatisfied
+condition (`no-acl`, `links`, `busy`, `voice`, `role`, `mode`, `call-unknown`, `call`, `hazard`,
+`profiles`, `services`, `active`, `hold`, `rewake`, `cooldown`, `retry`, `done`, `attempts`, `ready`, or
+the control phase `confirm`/`on`/`restore`). Session end clears the automatic controller; the phone's
+normal Bluetooth power mode remains.
 
 ## Integration values and parked-trial assumptions
 

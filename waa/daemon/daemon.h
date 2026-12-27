@@ -150,6 +150,7 @@ void btsniff_state_lost(void); /* HMI bus/BCA loss: call and service state unkno
    0 not sent, 1 method reply received, 2 sent but no reply (timeout: never resend). */
 enum { BDS_SNIFF_NOT_SENT, BDS_SNIFF_REPLIED, BDS_SNIFF_UNKNOWN };
 int bds_req_sniff(int on, int (*guard)(void *), void *ctx);
+long long bds_req_sent_at(void); /* monotonic ms of the last attempted send, 0 before one */
 int bthf_message(DBusMessage *m); /* bus.c: BTHF CallStatus signal and owner change */
 void hmi_bus_register(DBusConnection *c);
 int hmi_bus_pending(void); /* 1 when no HMI bus is registered or unread input is waiting */

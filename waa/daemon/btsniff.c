@@ -23,6 +23,9 @@ enum {
     BT_CONFIRM_MS = 10000,
     BT_RETRY_MS = 60000,
     BT_GAP_ABORT_MS = 3000,
+    BT_REWAKE_MS = 6000,
+    BT_ON_MIN_INTERVAL_MS = 30000,
+    BT_MAX_FAILURES = 3,
     BT_MAX_ATTEMPTS = 3,
     BT_HFP_STABLE_MS = 180000,
     BT_A2DP_CLOSED_MS = 15000
@@ -33,10 +36,10 @@ enum phase { P_IDLE, P_WAIT_ON, P_ON, P_RESTORE };
 static struct {
     int started, enabled, done, no_request;
     long long session_at, last_tick_at, last_hazard_at, active_since, phase_at, next_attempt_at;
-    long long req_at, off_retry_at;
+    long long req_at, off_retry_at, last_on_at, confirm_at;
     long long last_state_at, state_minute_at;
     enum phase phase;
-    int attempts, off_attempts, streak, state_changes;
+    int attempts, off_attempts, failures, streak, state_changes;
     int req_slot, req_epoch;
     long req_pid;
     unsigned long long req_born;
@@ -102,6 +105,9 @@ void btsniff_session_start(long long now)
     s.phase = P_IDLE;
     s.attempts = 0;
     s.off_attempts = 0;
+    s.failures = 0;
+    s.last_on_at = 0;
+    s.confirm_at = 0;
     s.streak = 0;
     s.req_slot = -1;
     s.req_pid = 0;
@@ -231,6 +237,8 @@ static int same_link(const struct acl_now *a)
            s.link_epoch == s.req_epoch;
 }
 
+static int on_ready(long long now);
+
 static int guard_on(void *ctx)
 {
     (void)ctx;
@@ -242,14 +250,23 @@ static int guard_on(void *ctx)
     }
     if (!calllink_acl_fresh(&a) || hmi_bus_pending())
         return 0;
-    if (!s.enabled || !s.started || s.done || s.no_request || !single_ok(&a, now) || a.mode != 0 ||
-        !same_link(&a))
+    if (!s.enabled || !s.started || s.done || s.no_request || s.failures >= BT_MAX_FAILURES ||
+        !single_ok(&a, now) || a.mode != 0 || !same_link(&a))
         return 0;
     if (!bthf_safe() || !hazard_clear(now) || !services_ready(now))
         return 0;
-    if (!s.active_since || now - s.active_since < BT_ACTIVE_HOLD_MS || now < s.next_attempt_at)
+    return on_ready(now);
+}
+
+static int on_ready(long long now)
+{
+    if (!s.enabled || !s.started || s.done || s.no_request || s.failures >= BT_MAX_FAILURES ||
+        !s.active_since || now < s.next_attempt_at)
         return 0;
-    return 1;
+    if (s.phase == P_ON)
+        return now - s.active_since >= BT_REWAKE_MS &&
+               (!s.last_on_at || now - s.last_on_at >= BT_ON_MIN_INTERVAL_MS);
+    return now - s.active_since >= BT_ACTIVE_HOLD_MS;
 }
 
 static int guard_off(void *ctx)
@@ -270,10 +287,12 @@ static int guard_off(void *ctx)
 
 static const char *state_block(long long now, const struct acl_now *a, int fresh)
 {
+    if (s.no_request)
+        return "done";
+    if (s.failures >= BT_MAX_FAILURES)
+        return "attempts";
     if (s.phase == P_WAIT_ON)
         return "confirm";
-    if (s.phase == P_ON)
-        return "on";
     if (s.phase == P_RESTORE)
         return "restore";
     if (!fresh)
@@ -286,6 +305,8 @@ static const char *state_block(long long now, const struct acl_now *a, int fresh
         return "voice";
     if (a->role < 0)
         return "role";
+    if (s.phase == P_ON && a->mode == 2)
+        return "on";
     if (a->mode != 0)
         return "mode";
     if (!bthf_seen)
@@ -300,14 +321,15 @@ static const char *state_block(long long now, const struct acl_now *a, int fresh
         return "services";
     if (!s.active_since)
         return "active";
-    if (now - s.active_since < BT_ACTIVE_HOLD_MS)
+    if (s.phase == P_ON) {
+        if (now - s.active_since < BT_REWAKE_MS)
+            return "rewake";
+        if (!s.last_on_at || now - s.last_on_at < BT_ON_MIN_INTERVAL_MS)
+            return "cooldown";
+    } else if (now - s.active_since < BT_ACTIVE_HOLD_MS)
         return "hold";
     if (now < s.next_attempt_at)
         return "retry";
-    if (s.no_request)
-        return "done";
-    if (s.attempts >= BT_MAX_ATTEMPTS)
-        return "attempts";
     return "ready";
 }
 
@@ -332,11 +354,14 @@ static void state_row(long long now, const struct acl_now *a, int fresh)
         return;
     if (changed)
         s.state_changes++;
+    long long hazard_ms = s.last_hazard_at ? now - s.last_hazard_at : -1;
+    if (hazard_ms < 0)
+        hazard_ms = 0; /* a guard can record the hazard after the tick's own clock */
     note("bt_state mode=%d active_ms=%lld links=%d busy=%d voice=%d hfp=%d a2dp=%d pbap=%d map=%d "
          "call_seen=%d call=%d/%d/%d hazard_ms=%lld block=%s phase=%d",
          mode, s.active_since ? now - s.active_since : 0, links, busy, voice,
          svc[0], svc[1], svc[2], svc[3], bthf_seen, bthf_state, bthf_c1, bthf_c2,
-         s.last_hazard_at ? now - s.last_hazard_at : -1, block, (int)s.phase);
+         hazard_ms, block, (int)s.phase);
     s.last_state_at = now;
     snprintf(s.last_state, sizeof s.last_state, "%s", sig);
 }
@@ -371,21 +396,24 @@ void btsniff_tick(long long now)
             s.active_since = now;
     } else
         s.active_since = 0;
-    if (s.done)
+    if (s.done) {
+        state_row(now, &a, fresh);
         return;
+    }
 
     switch (s.phase) {
     case P_IDLE:
         if (!fresh || a.links != 1 || a.busy || a.voice != 0 || a.role < 0 || a.mode != 0 ||
-            !bthf_safe() || !hazard_clear(now) || !services_ready(now) || !s.active_since ||
-            now - s.active_since < BT_ACTIVE_HOLD_MS || now < s.next_attempt_at)
+            !bthf_safe() || !hazard_clear(now) || !services_ready(now))
             break;
-        if (s.no_request || s.attempts >= BT_MAX_ATTEMPTS) {
+        if (s.no_request || s.failures >= BT_MAX_FAILURES) {
             s.done = 1;
-            if (s.attempts >= BT_MAX_ATTEMPTS)
+            if (s.failures >= BT_MAX_FAILURES)
                 note("bt_sniff phase=fail reason=attempts");
             break;
         }
+        if (!on_ready(now))
+            break;
         s.req_pid = a.pid;
         s.req_born = a.born;
         s.req_slot = a.slot;
@@ -398,13 +426,18 @@ void btsniff_tick(long long now)
             break;
         }
         s.attempts++;
+        long long sent = bds_req_sent_at();
+        if (sent <= 0)
+            sent = now;
+        s.last_on_at = sent;
         note("bt_sniff phase=on sent=%s attempt=%d at_ms=%lld", rc == BDS_SNIFF_REPLIED ? "1" : "unknown",
-             s.attempts, now - s.session_at);
+             s.attempts, sent - s.session_at);
         if (rc == BDS_SNIFF_UNKNOWN)
             s.no_request = 1; /* a timed-out request is never resent in this session */
-        s.req_at = now;
+        s.req_at = sent;
         s.phase = P_WAIT_ON;
-        s.phase_at = now;
+        s.phase_at = sent;
+        s.confirm_at = 0;
         s.streak = 0;
         break;
 
@@ -412,22 +445,30 @@ void btsniff_tick(long long now)
         if (!fresh || a.links != 1 || a.busy || a.voice != 0 || a.role < 0 || a.mode > 2 || !same_link(&a) ||
             !bthf_safe() || !hazard_clear(now)) {
             note("bt_sniff phase=fail reason=guard");
+            s.failures++;
             s.phase = P_RESTORE;
             s.phase_at = now;
             s.off_retry_at = 0;
+            s.off_attempts = 0;
             break;
         }
         if (now - s.phase_at > BT_CONFIRM_MS) {
             note("bt_sniff phase=fail reason=no-mode");
+            s.failures++;
             s.phase = P_RESTORE;
             s.phase_at = now;
             s.off_retry_at = 0;
+            s.off_attempts = 0;
             break;
         }
         if (a.mode == 2) {
-            if (++s.streak >= 2) {
-                note("bt_sniff phase=confirmed on_ms=%lld", now - s.phase_at);
-                s.phase = P_ON;
+            if (a.at > s.req_at && a.at > s.confirm_at) {
+                s.confirm_at = a.at;
+                if (++s.streak >= 2) {
+                    note("bt_sniff phase=confirmed on_ms=%lld", now - s.phase_at);
+                    s.failures = 0;
+                    s.phase = P_ON;
+                }
             }
         } else
             s.streak = 0;
@@ -439,6 +480,7 @@ void btsniff_tick(long long now)
             s.phase = P_RESTORE;
             s.phase_at = now;
             s.off_retry_at = 0;
+            s.off_attempts = 0;
             break;
         }
         if (!bthf_safe() || !hazard_clear(now) || !services_now_ok()) {
@@ -446,6 +488,7 @@ void btsniff_tick(long long now)
             s.phase = P_RESTORE;
             s.phase_at = now;
             s.off_retry_at = 0;
+            s.off_attempts = 0;
             break;
         }
         if (a.mode != 0 && a.mode != 2) {
@@ -454,21 +497,25 @@ void btsniff_tick(long long now)
             s.next_attempt_at = now + BT_RETRY_MS;
             break;
         }
-        if (a.mode == 0 && s.active_since && now - s.active_since >= BT_ACTIVE_HOLD_MS &&
-            now >= s.next_attempt_at && !s.no_request && s.attempts < BT_MAX_ATTEMPTS) {
+        if (a.mode == 0 && on_ready(now)) {
             int again = bds_req_sniff(1, guard_on, NULL);
             if (again == BDS_SNIFF_NOT_SENT) {
                 note("bt_sniff phase=fail reason=on-not-sent");
                 s.next_attempt_at = now + BT_RETRY_MS;
             } else {
                 s.attempts++;
+                long long again_sent = bds_req_sent_at();
+                if (again_sent <= 0)
+                    again_sent = now;
+                s.last_on_at = again_sent;
                 note("bt_sniff phase=on sent=%s attempt=%d at_ms=%lld",
-                     again == BDS_SNIFF_REPLIED ? "1" : "unknown", s.attempts, now - s.session_at);
+                     again == BDS_SNIFF_REPLIED ? "1" : "unknown", s.attempts, again_sent - s.session_at);
                 if (again == BDS_SNIFF_UNKNOWN)
                     s.no_request = 1;
-                s.req_at = now;
+                s.req_at = again_sent;
                 s.phase = P_WAIT_ON;
-                s.phase_at = now;
+                s.phase_at = again_sent;
+                s.confirm_at = 0;
                 s.streak = 0;
             }
         }

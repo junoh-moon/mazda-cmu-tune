@@ -25,6 +25,11 @@ int bds_req_sniff(int on, int (*guard)(void *), void *ctx)
     return BDS_SNIFF_NOT_SENT;
 }
 
+long long bds_req_sent_at(void)
+{
+    return 0;
+}
+
 int hmi_bus_pending(void)
 {
     return 1;

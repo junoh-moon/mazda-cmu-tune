@@ -2,18 +2,33 @@
    opcode 27, payload (27, 12, on) as the stock libjcibdsdbusclient message showed under qemu
    (astra 2026-12-24 busreal/busvm). Auto-start stays off: only the service already running answers.
    The caller's guard runs after the bus is open (authentication may take seconds) and immediately
-   before the one message send. A timeout after sending is reported as unknown so the caller never
-   resends a command that may already have reached the controller. */
+   before the one message send. bds_req_sent_at() gives the monotonic send time so the caller's mode
+   confirmation clock starts after a slow bus open. A timeout after sending is reported as unknown so
+   the caller never resends a command that may already have reached the controller. */
 #define _GNU_SOURCE
 #include "daemon.h"
 #include <string.h>
+
+static long long last_sent_at;
+
+long long bds_req_sent_at(void)
+{
+    return last_sent_at;
+}
+
+static int service_bus_pending(DBusConnection *c)
+{
+    return dbus_connection_get_dispatch_status(c) == DBUS_DISPATCH_DATA_REMAINS ||
+           dbus_connection_has_messages_to_send(c);
+}
 
 int bds_req_sniff(int on, int (*guard)(void *), void *ctx)
 {
     DBusConnection *c = bus_open(setting("WAA_SERVICE_BUS", "unix:path=/tmp/dbus_service_socket"));
     if (!c)
         return BDS_SNIFF_NOT_SENT;
-    if (!dbus_connection_get_is_connected(c) || !guard || !guard(ctx) || !dbus_connection_get_is_connected(c)) {
+    if (!dbus_connection_get_is_connected(c) || service_bus_pending(c) || !guard || !guard(ctx) ||
+        !dbus_connection_get_is_connected(c) || service_bus_pending(c)) {
         bus_close(c);
         return BDS_SNIFF_NOT_SENT;
     }
@@ -39,6 +54,7 @@ int bds_req_sniff(int on, int (*guard)(void *), void *ctx)
         return BDS_SNIFF_NOT_SENT;
     }
     DBusError err = DBUS_ERROR_INIT;
+    last_sent_at = wpp_now_ms();
     DBusMessage *r = dbus_connection_send_with_reply_and_block(c, m, 500, &err);
     dbus_message_unref(m);
     int rc = BDS_SNIFF_UNKNOWN; /* the send was attempted: only an error proving non-delivery is NOT_SENT */

@@ -53,6 +53,7 @@ int bds_req_sniff(int on, int (*guard)(void *), void *ctx)
         reqs[nreq++] = on;
     return rc;
 }
+long long bds_req_sent_at(void) { return g_now; }
 int64_t wpp_now_ms(void) { return g_now; }
 
 static int has(const char *s)
@@ -87,6 +88,9 @@ static void tick_at(long long t)
 }
 static long long base;
 #define BT_RETRY_MS 60000
+#define BT_REWAKE_MS 6000
+#define BT_ON_MIN_INTERVAL_MS 30000
+static void bus_delay_1900(void) { g_now += 1900; acl.at = g_now; }
 
 static void fresh(void)
 {
@@ -623,6 +627,7 @@ static void bus_gap_guard_case(void)
     tick_at(base + 61000);
     CHECK("a >3 s sample gap while the bus opens refuses the request", ncalls == 1 && nreq == 0 &&
           has("bt_sniff phase=fail reason=on-not-sent"));
+    CHECK("a hazard recorded at the real clock never reports a negative age", !has("hazard_ms=-4100"));
 }
 
 static void confirm_timeout_case(void)
@@ -684,6 +689,186 @@ static void state_row_case(void)
           has("bt_state mode=0") && has("call_seen=0") && has("block=call-unknown"));
 }
 
+static void fast_rearm_case(void)
+{
+    setup_full(200000, 200000);
+    long long r = run_to_on(70000);
+    CHECK("initial request before fast rearm test", r == base + 61000 && nreq == 1);
+    set_acl(r + 1000, 0, 2, 1, 0, 0);
+    tick_at(r + 1000);
+    set_acl(r + 2000, 0, 2, 1, 0, 0);
+    tick_at(r + 2000);
+    CHECK("Sniff confirmed before fast rearm test", has("bt_sniff phase=confirmed"));
+
+    for (long long u = r + 3000; u <= r + 30000; u += 1000) {
+        set_acl(u, 0, 2, 1, 0, 0);
+        tick_at(u);
+    }
+    for (long long u = r + 31000; u <= r + 36000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0); /* 5 s natural wake */
+        tick_at(u);
+    }
+    CHECK("a 5 s Active wake after confirmed Sniff does not re-request", nreq == 1);
+    long long t = 0;
+    for (long long u = r + 37000; u <= r + 45000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0);
+        tick_at(u);
+        if (nreq == 2) { t = u; break; }
+    }
+    CHECK("a 6 s Active wake after confirmed Sniff re-requests", t == r + 37000 && reqs[1] == 1 &&
+          has("bt_sniff phase=on sent=1 attempt=2"));
+    set_acl(t + 1000, 0, 2, 1, 0, 0);
+    tick_at(t + 1000);
+    set_acl(t + 2000, 0, 2, 1, 0, 0);
+    tick_at(t + 2000);
+    CHECK("re-request is confirmed within two Sniff samples", count_has("bt_sniff phase=confirmed") >= 2);
+}
+
+static void rearm_min_interval_case(void)
+{
+    setup_full(200000, 200000);
+    long long r = run_to_on(70000);
+    set_acl(r + 1000, 0, 2, 1, 0, 0);
+    tick_at(r + 1000);
+    set_acl(r + 2000, 0, 2, 1, 0, 0);
+    tick_at(r + 2000);
+    for (long long u = r + 3000; u <= r + 9000; u += 1000) {
+        set_acl(u, 0, 2, 1, 0, 0);
+        tick_at(u);
+    }
+    for (long long u = r + 10000; u <= r + 29000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0); /* >6 s Active but under the 30 s request interval */
+        tick_at(u);
+    }
+    CHECK("a re-request waits for the 30 s minimum request interval", nreq == 1);
+    set_acl(r + 30000, 0, 0, 1, 0, 0);
+    tick_at(r + 30000);
+    CHECK("the re-request is sent at the 30 s interval", nreq == 2 && reqs[1] == 1);
+}
+
+static void repeated_rearm_case(void)
+{
+    setup_full(200000, 200000);
+    long long r = run_to_on(70000);
+    long long on = r;
+    set_acl(r + 1000, 0, 2, 1, 0, 0);
+    tick_at(r + 1000);
+    set_acl(r + 2000, 0, 2, 1, 0, 0);
+    tick_at(r + 2000);
+    int ok = nreq == 1;
+    for (int k = 0; k < 4 && ok; k++) {
+        for (long long u = on + 3000; u <= on + 30000; u += 1000) {
+            set_acl(u, 0, 2, 1, 0, 0);
+            tick_at(u);
+        }
+        long long nxt = 0;
+        for (long long u = on + 31000; u <= on + 38000; u += 1000) {
+            set_acl(u, 0, 0, 1, 0, 0);
+            tick_at(u);
+            if (nreq == k + 2) { nxt = u; break; }
+        }
+        if (!nxt) { ok = 0; break; }
+        set_acl(nxt + 1000, 0, 2, 1, 0, 0);
+        tick_at(nxt + 1000);
+        set_acl(nxt + 2000, 0, 2, 1, 0, 0);
+        tick_at(nxt + 2000);
+        on = nxt;
+    }
+    CHECK("successful re-requests are not capped at three per session", ok && nreq == 5 &&
+          count_has("bt_sniff phase=confirmed") >= 5);
+}
+
+static void send_clock_case(void)
+{
+    setup_full(200000, 200000);
+    for (long long u = base + 1000; u <= base + 60000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0);
+        tick_at(u);
+    }
+    set_acl(base + 61000, 0, 0, 1, 0, 0);
+    before_guard = bus_delay_1900;
+    tick_at(base + 61000); /* actual send at base + 62900 */
+    CHECK("a request sent after a 1.9 s bus open is recorded once", nreq == 1 && ncalls == 1);
+    for (long long u = base + 63000; u <= base + 72000; u += 1000) {
+        int mode = u >= base + 71000 ? 2 : 0; /* two Sniff samples 9.1 s after the real send */
+        set_acl(u, 0, mode, 1, 0, 0);
+        tick_at(u);
+    }
+    CHECK("the 10 s confirmation clock starts at the actual send time",
+          has("bt_sniff phase=confirmed") && !has("bt_sniff phase=fail reason=no-mode"));
+}
+
+static void failure_limit_case(void)
+{
+    setup_full(200000, 200000);
+    long long r = run_to_on(70000);
+    CHECK("first request before the failure limit test", r == base + 61000 && nreq == 1);
+    for (long long u = r + 1000; u <= r + 400000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0); /* every request is left unconfirmed and times out */
+        tick_at(u);
+    }
+    CHECK("three consecutive failed confirmations stop further requests",
+          nreq == 3 && has("bt_sniff phase=fail reason=attempts") && has("block=attempts"));
+    int rows = count_has("bt_state ");
+    set_acl(r + 461000, 0, 0, 1, 0, 0);
+    tick_at(r + 461000);
+    CHECK("state reporting continues after the failure limit", count_has("bt_state ") > rows);
+}
+
+static void failure_reset_case(void)
+{
+    setup_full(200000, 200000);
+    long long r = run_to_on(70000);
+    long long t = 0;
+    for (long long u = r + 1000; u <= r + 200000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0);
+        tick_at(u);
+        if (nreq == 2) { t = u; break; }
+    }
+    CHECK("a request follows one unconfirmed failure", t > 0 && nreq == 2);
+    set_acl(t + 1000, 0, 2, 1, 0, 0);
+    tick_at(t + 1000);
+    set_acl(t + 2000, 0, 2, 1, 0, 0);
+    tick_at(t + 2000);
+    CHECK("a successful confirmation is recorded before the reset check",
+          has("bt_sniff phase=confirmed"));
+    long long last_on = t;
+    int ok = 1;
+    for (int f = 0; f < 2; f++) {
+        long long nxt = 0;
+        long long expect = 3 + f;
+        for (long long u = last_on + 3000; u <= last_on + 200000; u += 1000) {
+            set_acl(u, 0, 0, 1, 0, 0);
+            tick_at(u);
+            if (nreq == expect) { nxt = u; break; }
+        }
+        if (!nxt) { ok = 0; break; }
+        last_on = nxt;
+    }
+    CHECK("a confirmation resets the consecutive failure count", ok && nreq == 4 &&
+          !has("bt_sniff phase=fail reason=attempts"));
+    long long fifth = 0;
+    for (long long u = last_on + 1000; u <= last_on + 200000; u += 1000) {
+        set_acl(u, 0, 0, 1, 0, 0);
+        tick_at(u);
+        if (nreq == 5) { fifth = u; break; }
+    }
+    CHECK("two failures after a success still allow another request", fifth > 0 && nreq == 5);
+}
+
+static void duplicate_sample_case(void)
+{
+    setup_full(200000, 200000);
+    long long r = run_to_on(70000);
+    set_acl(r + 1000, 0, 2, 1, 0, 0);
+    tick_at(r + 1000);
+    tick_at(r + 2000); /* the same cached ACL sample (a.at unchanged) */
+    CHECK("a repeated cached Sniff sample is not counted twice", has("bt_sniff phase=confirmed") == 0);
+    set_acl(r + 3000, 0, 2, 1, 0, 0);
+    tick_at(r + 3000);
+    CHECK("a fresh second Sniff sample confirms", has("bt_sniff phase=confirmed"));
+}
+
 static void disabled_case(void)
 {
     fresh();
@@ -723,6 +908,13 @@ int main(void)
     confirm_timeout_case();
     active_release_guard_case();
     state_row_case();
+    fast_rearm_case();
+    rearm_min_interval_case();
+    repeated_rearm_case();
+    send_clock_case();
+    failure_limit_case();
+    failure_reset_case();
+    duplicate_sample_case();
     disabled_case();
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

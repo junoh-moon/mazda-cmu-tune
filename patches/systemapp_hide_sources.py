@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Four small edits in /jci/gui/apps/system/js/systemApp.js (the optional "menus" item).
+"""Edits in /jci/gui/apps/system/js/systemApp.js (the optional "menus" item).
 
 1. Hide entertainment sources whose services phase 1 turns off (or this car does not have):
    only _buildEntertainmentDataList changes; the master list (and the USB/CarPlay/AA index
@@ -13,6 +13,8 @@
    status bar), so the logo stays instead of the warning dialog. Its hooks (displayed, no longer
    displayed, context out), and with them every message to MMUI, stay as they are. Its dialog
    controlProperties stay too: NoCtrlTmplt never reads them.
+5. Omit HD Traffic from the displayed Applications list. Phase 1 stops jcitraffic;
+   keep the master list and its vehicle-status index intact.
 Fail-closed: every anchor must be found exactly once.
 Usage: systemapp_hide_sources.py <in systemApp.js> <out systemApp.js>
 """
@@ -33,6 +35,9 @@ NEW_COND = ('        if (this._masterEntertainmentDataList.items[i].appData.isVi
 APPS_FUNC = 'systemApp.prototype._initApplicationsDataList = function()'
 APPS_LINE = '    this._updateApplicationStructure(this._vehicleConfigurationType);\n'
 APPS_HOOK = '    utility.loadScript("apps/_cmumeters/js/cmumetersHook.js");  // cmu-tune meters\n'
+APPS_BUILD = 'systemApp.prototype._buildApplicationsDataList = function()'
+APPS_VISIBLE = '        if (this._masterApplicationDataList.items[i].appData.isVisible)'
+SKIP_TRAFFIC = '        if (this._masterApplicationDataList.items[i].appData.appName === "hdtrafficimage") continue;  // cmu-tune'
 
 
 DISC_FIRST = 'systemApp.prototype._displayedDisclaimer = function()'
@@ -97,6 +102,12 @@ def disclaimer_as_logo(text):
 
 
 def patch(text):
+    lines = text.split('\n')
+    b, e = block(lines, APPS_BUILD, '};')
+    if lines[b:e].count(APPS_VISIBLE) != 1:
+        raise SystemExit('expected one Applications visibility check')
+    lines.insert(lines.index(APPS_VISIBLE, b, e), SKIP_TRAFFIC)
+    text = '\n'.join(lines)
     text = set_disclaimer(text, DISC_FIRST, 0)
     text = set_disclaimer(text, DISC_RETRY, 1000)
     if text.count(FUNC) != 1:
@@ -125,4 +136,4 @@ if __name__ == '__main__':
     src, dst = sys.argv[1:3]
     data = open(src, 'rb').read().decode('latin-1')  # byte-preserving round trip
     open(dst, 'wb').write(patch(data).encode('latin-1'))
-    print('hid', len(HIDDEN), 'entertainment sources; disclaimer timer 0 ms (retry 1000 ms) on the logo screen; meters hook loader')
+    print('hid', len(HIDDEN), 'entertainment sources and HD Traffic; disclaimer timer 0 ms (retry 1000 ms) on the logo screen; meters hook loader')

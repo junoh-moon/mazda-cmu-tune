@@ -21,6 +21,7 @@ import radio_select as rs           # noqa: E402
 import wl128x_fw as wf              # noqa: E402
 import list2_wrap as lw             # noqa: E402
 import mainmenu_wrap as mw          # noqa: E402
+import zoom_video as zv             # noqa: E402
 
 
 def esc(s):
@@ -128,6 +129,18 @@ def mainmenuwrap_recipe():
                   mw.REL_LINE.rstrip('\n'), mw.RIGHT_REL_NEW.rstrip('\n')))
 
 
+def trlogo_recipe():
+    return ('# item uiprobe Zoom: 1 s intro video from the stock 5 s TranLogo.ivf (car/lib.sh trim_edit)\n'
+            f'size {zv.TRAN_SIZE}\n'
+            f'md5 {zv.TRAN_ORIG_MD5} {zv.TRAN_NEW_MD5}\n')
+
+
+def looplogo_recipe():
+    return ('# item uiprobe Zoom: plain logo from the stock LoopLogo.ivf (car/lib.sh copy_edit)\n'
+            f'source {zv.LOOP_SRC}\n'
+            f'md5 {zv.NEWLOOP_ORIG_MD5} {zv.LOOP_SRC_MD5}\n')
+
+
 def stage1_recipe():
     ours = open(os.path.join(REPO, 'car/stage_1.sh'), encoding='utf-8').read()
     # stock stage_1.sh is exactly "#!/bin/sh" and one empty line; anything else is refused
@@ -185,7 +198,8 @@ RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systema
                                          rs.WIFI_OLD, rs.WIFI_NEW),
            'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",
                                            rs.CFG_OLD, rs.CFG_NEW),
-           'list2wrap.txt': list2wrap_recipe, 'mainmenuwrap.txt': mainmenuwrap_recipe}
+           'list2wrap.txt': list2wrap_recipe, 'mainmenuwrap.txt': mainmenuwrap_recipe,
+           'tranlogo.trim': trlogo_recipe, 'looplogo.copy': looplogo_recipe}
 
 if __name__ == '__main__':
     out = sys.argv[1]

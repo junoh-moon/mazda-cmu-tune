@@ -61,6 +61,8 @@ mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one i
 cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
 cp "$ROOTFS/jci/vui/plugins/vui_plugin_satradio.so" "$ROOTFS/jci/vui/plugins/vui_plugin_xmaudio.so" "$F/jci/vui/plugins/"
+mkdir -p "$F/jci/resources"   # the boot videos (item uiprobe Zoom)
+cp -p "$ROOTFS/jci/resources/TranLogo.ivf" "$ROOTFS/jci/resources/newLoopLogo.ivf" "$ROOTFS/jci/resources/LoopLogo.ivf" "$F/jci/resources/"
 cp "$ROOTFS/etc/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
 echo "123.45 100.00" > "$F/proc/uptime"
 echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"

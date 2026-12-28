@@ -195,7 +195,9 @@ err() { echo "FAIL: $*"; return 1; }
 
 # manifest line: <item> <target path> <recipe kind: sm | text> <recipe file in recipes/>
 # (two more kinds change no file content: "link" and "hide", see link_state and hide_state;
-# kind "bin" replaces a few bytes of a stock binary in one or more places, see bin_edit)
+# kind "bin" replaces a few bytes of a stock binary in one or more places, see bin_edit;
+# kind "trim" cuts a pinned prefix of a stock file, kind "copy" copies another stock file, see
+# trim_edit and copy_edit)
 # Nothing OEM-derived is shipped: each target is edited on the car by car/smedit.awk or
 # car/textedit.awk from its recipe. What was done is recorded per target in $BASE/applied/*.rec:
 #   line 1: md5 of the original (also kept as the backup file)
@@ -438,6 +440,43 @@ bin_edit() {   # recipe in out
     [ "$(md5 "$be_out")" = "$be_r" ] || { rm -f "$be_out"; echo 'result differs from the pinned md5'; return 1; }
 }
 
+# Trimmed copy (item uiprobe Zoom: stock TranLogo.ivf to its 1 s prefix). Recipe lines:
+#   size <bytes> 
+#   md5 <md5 of the stock file> <md5 of the result>
+# The suffix is cut with head -c; the pinned md5 proves the exact stock frame boundary.
+trim_edit() {   # recipe in out
+    tr_r=$1; tr_in=$2; tr_out=$3
+    [ ! -e "$tr_out" ] && [ ! -L "$tr_out" ] || { echo "output exists: $tr_out"; return 1; }
+    tr_sz=$(awk '$1 == "size" {print $2}' "$tr_r" 2>/dev/null)
+    tr_s=$(awk '$1 == "md5" {print $2}' "$tr_r" 2>/dev/null)
+    tr_n=$(awk '$1 == "md5" {print $3}' "$tr_r" 2>/dev/null)
+    case "$tr_sz" in ''|*[!0-9]*) echo 'bad trim recipe'; return 1;; esac
+    case "$tr_s$tr_n" in *[!0-9a-f]*) echo 'bad trim recipe'; return 1;; esac
+    [ "${#tr_s}" = 32 ] && [ "${#tr_n}" = 32 ] || { echo 'bad trim recipe'; return 1; }
+    [ "$(md5 "$tr_in")" = "$tr_s" ] || { echo 'not the pinned stock file'; return 1; }
+    head -c "$tr_sz" "$tr_in" > "$tr_out" 2>/dev/null || { rm -f "$tr_out"; echo 'write failed'; return 1; }
+    [ "$(($(wc -c < "$tr_out")))" = "$tr_sz" ] && [ "$(md5 "$tr_out")" = "$tr_n" ] ||
+        { rm -f "$tr_out"; echo 'result differs from the pinned md5'; return 1; }
+}
+
+# Copied stock file (item uiprobe Zoom: newLoopLogo.ivf from stock LoopLogo.ivf). Recipe lines:
+#   source <path relative to the root>
+#   md5 <md5 of the target's stock file> <md5 of the source/result>
+copy_edit() {   # recipe in out [root]
+    cp_r=$1; cp_in=$2; cp_out=$3; cp_root=${4:-$ROOT}
+    [ ! -e "$cp_out" ] && [ ! -L "$cp_out" ] || { echo "output exists: $cp_out"; return 1; }
+    cp_src=$(awk '$1 == "source" {print $2}' "$cp_r" 2>/dev/null)
+    cp_s=$(awk '$1 == "md5" {print $2}' "$cp_r" 2>/dev/null)
+    cp_n=$(awk '$1 == "md5" {print $3}' "$cp_r" 2>/dev/null)
+    case "$cp_src" in /*) ;; *) echo 'bad copy source'; return 1;; esac
+    case "$cp_s$cp_n" in *[!0-9a-f]*) echo 'bad copy recipe'; return 1;; esac
+    [ "${#cp_s}" = 32 ] && [ "${#cp_n}" = 32 ] || { echo 'bad copy recipe'; return 1; }
+    [ "$(md5 "$cp_in")" = "$cp_s" ] || { echo 'not the pinned stock file'; return 1; }
+    [ -f "$cp_root$cp_src" ] && [ "$(md5 "$cp_root$cp_src")" = "$cp_n" ] || { echo 'source differs from the pinned md5'; return 1; }
+    cat "$cp_root$cp_src" > "$cp_out" 2>/dev/null || { rm -f "$cp_out"; echo 'write failed'; return 1; }
+    [ "$(md5 "$cp_out")" = "$cp_n" ] || { rm -f "$cp_out"; echo 'result differs from the pinned md5'; return 1; }
+}
+
 # Grown copy (item radio's module; patches/wl12xx_diag.py). Recipe lines (comments, empty lines aside):
 #   md5 <md5 of the stock file> <md5 of the result>     size <stock size> <result size>
 #   blob <md5 of our bytes file> <its size>
@@ -524,9 +563,14 @@ bin_adopt() {   # path recipe-file
 apply_recipe() {
     ae=$ROOT/tmp/cmutune.e.$$
     [ -f "$3" ] && [ -r "$3" ] && [ -s "$3" ] || { err "cannot read $3"; return 1; }
-    [ "$1" = bin ] || [ -z "$(tail -c 1 "$3")" ] || { err "$3 does not end with a newline"; return 1; }
+    case "$1" in
+        bin|trim|copy) ;;
+        *) [ -z "$(tail -c 1 "$3")" ] || { err "$3 does not end with a newline"; return 1; } ;;
+    esac
     case "$1" in
         bin) rm -f "$4"; bin_edit "$2" "$3" "$4" > "$ae" 2>&1;;   # $4: a temporary name of ours
+        trim) rm -f "$4"; trim_edit "$2" "$3" "$4" > "$ae" 2>&1;;
+        copy) rm -f "$4"; copy_edit "$2" "$3" "$4" "$ROOT" > "$ae" 2>&1;;
         sm) awk -v RECIPE="$2" -f "$HERE/smedit.awk" "$3" "$3" > "$4" 2> "$ae" &&
             awk -v MODE=check -v RECIPE="$2" -f "$HERE/smedit.awk" "$4" 2>> "$ae";;
         text) awk -v RECIPE="$2" -f "$HERE/textedit.awk" "$3" > "$4" 2> "$ae";;

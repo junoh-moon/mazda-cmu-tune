@@ -682,6 +682,8 @@ cmd_unified() {  # the version is checked by the caller: X.Y.Z (unified) or X.Y.
     t syslog_rules python3 -I tests/syslog_rules_test.py "$RF" "$QEMU_ARM" "$OUT/cmutune-oracle/rules.xml"
     # item usbquiet: the stock and the patched USB manager's real ping and recovery code side by side (qemu-arm)
     t usbquiet python3 -I tests/usbquiet_test.py "$RF" "$QEMU_ARM" "$ARM_CC"
+    # item btfast: the packaged tool and lib.sh against the stock settings server (the CMU's BusyBox, PRoot + qemu-arm)
+    t btfast_stock env "QEMU_ARM=$QEMU_ARM" "MX5DR_PROOT=$MX5DR_PROOT" sh tests/btfast_stock_test.sh "$RF" "$ARM_CC"
     for f in car_fixture touch_fixture; do
         t "$f-sh" sh "tests/${f}_test.sh" "$SM" "$RF"
         t "$f-bb" env "TEST_SHELL=$L/bin/bbsh" "TEST_AWK=$L/bin/bbawk" sh "tests/${f}_test.sh" "$SM" "$RF"

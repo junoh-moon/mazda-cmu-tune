@@ -90,6 +90,7 @@ python3 tools/build_package.py --car-sm <차량에서 받은 /jci/sm 폴더> --r
 sh tests/recipe_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>     # AWKS="awk|busybox awk|<차 BusyBox> awk"
 sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 python3 -I tests/usbquiet_test.py <펌웨어 rootfs> <qemu-arm> <m3 툴체인 gcc>   # 항목 usbquiet: 순정과 수정본의 USB 관리자 코드
+QEMU_ARM=<qemu-arm> MX5DR_PROOT=<proot> sh tests/btfast_stock_test.sh <펌웨어 rootfs> <m3 툴체인 gcc>   # 항목 btfast: 순정 설정 서비스에 실제로 쓰고 되돌리기 (build_package.py --arm-cc 뒤)
 sh tests/touch_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 python3 tests/meters_daemon_test.py      # METERS_CFLAGS="-g -fsanitize=address,undefined" 로도
 node tests/meters_gui_test.js

@@ -25,6 +25,14 @@ METERS_LINK = ('meters', '/jci/gui/apps/_cmumeters', 'link', '/data_persist/cmu-
 HIDE = [('xmvoice', '/jci/vui/plugins/vui_plugin_satradio.so', 'vui_plugin_satradio.cmutune-off'),
         ('xmvoice', '/jci/vui/plugins/vui_plugin_xmaudio.so', 'vui_plugin_xmaudio.cmutune-off')]
 
+# btfast (opt-in): one value of the stock settings service, changed by car/btfast-set.c (manifest kind
+# "setting", recipe column "<stock value>:<our value>"). How long jciBCA waits for the phone's own
+# Bluetooth connection before it connects itself, in ms. The two libraries are pinned in
+# stock-md5.txt and checked on the car: the API the tool calls and the reader of the value.
+SETTING = ('btfast', 'com/jci/blm/bca/incomingConnTimeout', 5000, 2000)
+SETTING_PINS = {'/jci/lib/libjcisettings.so': '3913afb7286bec68cbee5cd2a67422e0',
+                '/jci/bca/svcjcibca.so': 'bda99366c5d34290bbfae2d39831ccc0'}
+
 
 def md5(path):
     return hashlib.md5(open(path, 'rb').read()).hexdigest()
@@ -163,12 +171,17 @@ def main():
         for item, target, kind, recipe, name in TARGETS:
             if recipe in ('list2wrap.txt', 'mainmenuwrap.txt'):
                 s.write(f'{target} {md5(src[name])}\n')
+        for target, pin in SETTING_PINS.items():
+            if md5(os.path.join(a.rootfs, target.lstrip('/'))) != pin:
+                raise SystemExit(f'{target} is not the pinned stock file (item btfast)')
+            s.write(f'{target} {pin}\n')
 
     with open(os.path.join(out, 'manifest.txt'), 'w') as m:
         m.write('# item target recipe_kind recipe (edited on the car; nothing OEM-derived is shipped)\n')
         for item, target, kind, recipe, _ in TARGETS:
             m.write(f'{item} {target} {kind} {recipe}\n')
         m.write(' '.join(METERS_LINK) + '\n')
+        m.write('{} {} setting {}:{}\n'.format(*SETTING))
         off = [s for g in json.load(open(os.path.join(REPO, 'profiles/phase1.json')))['groups'] for s in g['disable']]
         if 'jciXMMGR' not in off:
             raise SystemExit('xmvoice hides the XM voice plugins, but the profile keeps jciXMMGR on')
@@ -220,12 +233,21 @@ def main():
         exe = os.path.join(out, 'meters/cmumetersd')
         run([a.arm_cc, '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror', '-o', exe,
              os.path.join(REPO, 'meters/daemon/cmumetersd.c'), '-lm', '-lrt'])
-        for program in (native, exe):
+        setter = os.path.join(out, 'btfast-set')
+        run([a.arm_cc, '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror', '-s', f'-DKEY="{SETTING[1]}"', f'-DSTOCK={SETTING[2]}u',
+             f'-DOURS={SETTING[3]}u', '-o', setter, os.path.join(REPO, 'car/btfast-set.c'),
+             # the stock library it opens uses threads: libpthread from the start
+             '-Wl,--no-as-needed', '-ldl', '-lpthread'])
+        with open(setter + '.md5', 'w') as f:
+            f.write(md5(setter) + '\n')
+        for program in (native, exe, setter):
             info = subprocess.run(['readelf', '-hAlWd', program], capture_output=True, text=True, check=True).stdout
             if 'Machine:' not in info or not re.search(r'Machine:\s+ARM\b', info) or '/lib/ld-linux.so.3' not in info:
                 raise SystemExit(f'incompatible ARM executable: {program}')
             if program == native and set(re.findall(r'NEEDED.*?\[(.*?)\]', info)) != {'libc.so.6'}:
                 raise SystemExit('native radio worker requires a library outside the stock libc')
+            if program == setter and set(re.findall(r'NEEDED.*?\[(.*?)\]', info)) != {'libdl.so.2', 'libpthread.so.0', 'libc.so.6'}:
+                raise SystemExit('btfast-set requires an unexpected library')
             syms = subprocess.run(['readelf', '-sW', '--dyn-syms', program], capture_output=True, text=True, check=True).stdout
             newest = max((tuple(int(x) for x in v.split('.')) for v in re.findall(r'@GLIBC_([0-9.]+)', syms)), default=(0,))
             if newest > (2, 11):

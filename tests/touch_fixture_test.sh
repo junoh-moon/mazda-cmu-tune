@@ -2657,6 +2657,23 @@ touch_run 1; reset; mv "$DLG" "$F/jci-dialog.away"
 : > "$RT"; touch_run
 mv "$F/jci-dialog.away" "$DLG"
 check 'restore without jci-dialog: originals back, restarted' 'orig_all && restarted'
+# opt-in item btfast (CMUTUNE-BTFAST at the USB root), with a stand-in tool whose service is $F/setting
+mkdir -p "$F/jci/bca" "$F/jci/lib"; cp "$ROOTFS/jci/bca/svcjcibca.so" "$F/jci/bca/"; cp "$ROOTFS/jci/lib/libjcisettings.so" "$F/jci/lib/"
+cp -p "$U/cmutune/btfast-set" "$F/bt.tool"; cp -p "$U/cmutune/btfast-set.md5" "$F/bt.md5"
+cat > "$U/cmutune/btfast-set" <<STUB
+#!/bin/sh
+[ -f "$F/setting" ] || exit 1
+case "\$1" in on) echo 2000 > "$F/setting";; off) echo 5000 > "$F/setting";; esac
+if [ "\$(cat "$F/setting")" = 5000 ]; then echo btfast=stock; else echo btfast=ours; fi
+STUB
+m5 "$U/cmutune/btfast-set" > "$U/cmutune/btfast-set.md5"
+echo 5000 > "$F/setting"; : > "$U/CMUTUNE-BTFAST"; touch_run 1; reset
+check 'btfast: INSTALL with the file on the stick turns it on' 'sm_is "$P1_SM" && [ "$(cat "$F/setting")" = 2000 ]'
+mv "$F/setting" "$F/setting.away"; : > "$RT"; touch_run
+check 'restore, settings service silent: not done, no restart' 'sm_is "$ORIG_SM" && ! restarted && grep -q "^restore: result=1" "$LOG_U"'
+mv "$F/setting.away" "$F/setting"; : > "$RT"; touch_run
+check 'restore again: btfast back to 5000 counts as a change, restarted' 'orig_all && [ "$(cat "$F/setting")" = 5000 ] && restarted'
+rm -f "$U/CMUTUNE-BTFAST"; mv "$F/bt.tool" "$U/cmutune/btfast-set"; mv "$F/bt.md5" "$U/cmutune/btfast-set.md5"
 rm -f "$RT" "$RT.done"; reset; repin
 
 # 15. USB entry: the .up name expression starts touch.sh only when exactly one CMUTUNE.ID exists

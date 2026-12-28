@@ -29,6 +29,7 @@ status() {
     echo "uiprobe   : $(item_state uiprobe)"
     echo "aafade    : $(item_state aafade)"
     echo "radio     : $(opt_state radio)"
+    echo "btfast    : $(item_state btfast)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$st_p1" = on ] || p=-
     echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
@@ -109,11 +110,19 @@ profiler_off() {
 # a hub appears, ACC goes off or the next boot; stock repeats it every 5.5 s for ever on this car's empty bus 2).
 # and radio (the stock Wi-Fi start asks CMU TUNE's selector which wl12xx module to load:
 # lib.sh radio_on, car/radio-pick).
+# and btfast (the stock setting incomingConnTimeout, 5000 -> 2000 ms: how long the Bluetooth manager
+# waits for the phone before it calls the phone itself; lib.sh setting_*). Opt-in: on only while the
+# empty file CMUTUNE-BTFAST is at the USB root; phase 1 on without it puts the stock value back.
 # A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
-OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio'
+OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio btfast'
 optional_on() {
     for it in $OPTIONAL; do
+        if [ "$it" = btfast ] && [ ! -f "$(dirname "$HERE")/CMUTUNE-BTFAST" ]; then
+            [ "$(item_state btfast)" = foreign ] || item_off btfast > /dev/null ||
+                echo "WARN: btfast not all original ($(item_state btfast))"
+            continue
+        fi
         ms=$(item_state "$it")
         case "$ms" in
             # on: updates; mixed: finishes a change a power cut interrupted (xmvoice has two files)

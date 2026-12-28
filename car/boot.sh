@@ -18,7 +18,12 @@ rollback() {
     (
         item_off phase1
         console_off || echo 'WARN: syslog console line left quiet'
-        for it in menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio; do   # optional items (car/menu OPTIONAL)
+        for it in menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio btfast; do   # optional items (car/menu OPTIONAL)
+            # btfast needs the stock settings service, which starts after stage_1.sh (sm.conf): wait
+            # for it, last and with / read-only again. No answer: incomplete, the next boot retries.
+            if [ "$it" = btfast ] && [ "$(item_state btfast)" = mixed ]; then
+                finish_mounts; setting_wait "${CMUTUNE_SETTING_WAIT:-90}"
+            fi
             case "$(opt_state "$it")" in   # off too: clears records an interrupted run left
                 on|mixed|off) item_off "$it" || echo "WARN: $it not all original ($(item_state "$it"))";;
             esac
@@ -27,7 +32,7 @@ rollback() {
         # done only when the services and every CMU-owned optional file are original again
         # (an optional file another tool changed is not ours to restore)
         opt_left=
-        for it in menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio; do
+        for it in menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio btfast; do
             case "$(opt_state "$it")" in on|mixed) opt_left="$opt_left $it";; esac
         done
         console=$(console_state)

@@ -342,6 +342,7 @@ USB_ONLY = (
     (r'install\.sh|touch\.sh|trial|(purge|prune_logs|reboot_cmu|waa_save_snapshots|waa_space)\.sh|analyze_logs\.py'
      r'|cmutune/(menu|touch\.sh|aatouch\.sh|drivetouch\.sh|smedit\.awk|textedit\.awk)',
      'the installers, screens and tools that run from the stick (analyze_logs.py: on a PC)'),
+    (r'cmutune/btfast-set(\.md5)?', 'the opt-in item btfast: copied to the car only when the stick asks for it (CMUTUNE-BTFAST)'),
     (r'cmutune/recipes/[^/]+|cmutune/radio-native\.md5',
      "what CMU TUNE edits the car's own files with, what the diagnostic module is made from, the md5 the selector's stock path is held to"),
     (r'SHA256SUMS|(libmx5dr(-vimtap|-ldstap)?\.so|mx5dr-(collector|guard|sha256)|tunnels-v1\.bin|waa-recovery)\.sha256',

@@ -143,7 +143,6 @@ def main():
             src[name] = os.path.join(a.rootfs, target.lstrip('/'))
             run(py + [os.path.join(REPO, 'patches/ui_transitions.py'), src[name], os.path.join(oracle, name)])
     run(['node', os.path.join(REPO, 'tests/ui_transitions_test.js'), a.rootfs, oracle])
-    run(['node', os.path.join(REPO, 'tests/zoom_hold_test.js'), os.path.join(oracle, 'GuiFramework.js')])
     # a real ES5 parse of the five generated GUI files (acorn inside node, hence --expose-internals)
     run(['node', '--expose-internals', os.path.join(REPO, 'tests/ui_es5_test.js'), a.rootfs, oracle])
     run(py + [os.path.join(REPO, 'patches/radio_select.py'), src['start_wifi.sh'], os.path.join(oracle, 'start_wifi.sh'),

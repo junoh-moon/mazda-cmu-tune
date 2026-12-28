@@ -87,11 +87,9 @@ function cmuUiAttach(fw, ctxtObj, receipt, template) {
         warm: !!(entry && entry.isLoaded && (entry._cmuUiGeneration || 0) <= receipt.generation)};
 }
 """
-ZOOM = Path(__file__).with_name('zoom_hold.js').read_text().rstrip()
 FRAMEWORK = [
-    ('function GuiFramework()', CLOCK + '\n' + ZOOM + '\nfunction GuiFramework() // cmu-tune uiprobe zoom'),
-    before(QUEUE, """    try { cmuUiArrive(this, jsObject); } catch (err) { /* The probe never interrupts the router. */ }
-    try { if (cmuZoomHold(this, jsObject)) return; } catch (err) { try { cmuZoomAbort(this); } catch (err2) { /* fail open */ } }"""),
+    ('function GuiFramework()', CLOCK + '\nfunction GuiFramework() // cmu-tune uiprobe'),
+    before(QUEUE, """    try { cmuUiArrive(this, jsObject); } catch (err) { /* The probe never interrupts the router. */ }"""),
     after('    this._templatesLoaded[templateName] = {isLoaded:true, nameCounter:0};',
           """    try {
         this._cmuUiGeneration = (this._cmuUiGeneration || 0) + 1;

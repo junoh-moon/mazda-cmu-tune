@@ -7,6 +7,17 @@ const path = require('path');
 const vm = require('vm');
 const [root, oracle] = process.argv.slice(2);
 const gui = path.join(root, 'jci/gui');
+// Reverse, calls and projection can precede HomeScreen or replace it entirely.
+// Keep context, focus and transition in the same stock queue, even before idle.
+function router(file) {
+    const source = fs.readFileSync(file, 'utf8');
+    return source.match(/^GuiFramework\.prototype\.routeMmuiMsg = function\(jsObject\)[\s\S]*?^}/m)[0];
+}
+const original = router(path.join(gui, 'framework/js/GuiFramework.js'));
+const installed = router(path.join(oracle, 'GuiFramework.js'));
+const receipt = '    try { cmuUiArrive(this, jsObject); } catch (err) { /* The probe never interrupts the router. */ }\n';
+assert.ok(installed.replace(receipt, '') === original,
+    'startup must preserve the entire stock MMUI router except for the arrival timestamp');
 const css = fs.readFileSync(path.join(gui, 'common/transitions/css/TransitionsGen.css'), 'utf8');
 const aa = 'androidauto.AndroidAutoUI';
 // App context tables and template defaults in apps/{androidauto,system,phone}

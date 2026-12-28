@@ -527,7 +527,7 @@ bin_edit() {   # recipe in out
 }
 
 # Trimmed copy (item uiprobe Zoom: stock TranLogo.ivf to its 1 s prefix). Recipe lines:
-#   size <bytes> 
+#   size <bytes>
 #   md5 <md5 of the stock file> <md5 of the result>
 # The suffix is cut with head -c; the pinned md5 proves the exact stock frame boundary.
 trim_edit() {   # recipe in out

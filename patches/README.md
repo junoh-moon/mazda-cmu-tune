@@ -17,12 +17,12 @@
 | G1-12 | 쓸모없는 오류 두 줄을 플래시 오류 기록에서 빼기 | **구현**(1.2.10, 선택 항목 `logquiet`): 순정 패턴 DB(`/etc/syslog-ng/rules/rules.xml`) 끝에 규칙 둘(`hub 2-0:1.0: hub_events state 7 …`, CarPlay `Invalid UTCtime`)을 더해 순정 `useless_errors` 태그로 플래시 오류 기록에서 뺌(2026-11-24 주행의 남은 오류 기록 1189줄 중 791줄, 약 66.5 %). RAM 기록에는 남음. 차의 syslog-ng 3.3.5를 qemu로 돌려 확인 | `patches/syslog_rules.py`, `tests/syslog_rules_test.py` |
 | G1-13 | 정비 알림 사슬의 로그 줄이기 | **구현**(1.2.10, 차주 승인 2026-11-25, 선택 항목 `logquiet`와 `console`): GUI는 `Log.js`가 차에서도 앱별 수준을 보고 `logDefaults.js`의 `schedmaint`만 warn(다른 앱의 Info는 그대로); 네이티브는 패턴 DB 규칙이 사슬의 반복 Info 줄(VWM, VBS_BUS_VWM, MMUI_SCHEDMAINT, MMUI_COMMON StatusUpdateSchedMaint, MMUI_EMNAVI EndStateSbn_NextTurn, MMUI_SYSTEM 776의 같은 문맥 줄)에 `cmutune_quiet` 태그를 달고 RAM 기록 경로가 순정 사용자 필터 `f_user`로 그 줄을 뺌. Warn/Error, PASCD, AAPA 세션 상태, ACC ON은 남음(시험). 2026-11-24 순정 기록에서 줄 67.7 %, 바이트 64.2 % | `patches/gui_log_quiet.py`, `tests/gui_log_quiet_test.js`, `car/lib.sh` console |
 | G1-14 | 빈 두 번째 USB 버스의 끝없는 복구 멈추기 | **구현**(1.2.10, 차주 결정 2026-11-25, 선택 항목 `usbquiet`): `svcjciusbmgr.so`의 `CUsbMgrUSBLogicalDeviceHubRoot::Ping` 안(280바이트, 46줄). 허브가 없는 버스 1 외의 루트 허브는 순정 복구를 세 번 받고, 네 번째에 한 줄을 남긴 뒤 허브가 생기거나 ACC가 꺼지거나 다음 부팅까지 그대로 둠. 버스 1은 셈하지 않음. 실차 미검증 | 아래 "빈 두 번째 USB 버스", `patches/usbmgr_bounded_recovery.py`, `tests/usbquiet_test.py` |
-| G1-15 | 순정 화면 전환의 준비 시간과 콜백 간격 측정 | `uiprobe`를 기본 설치합니다. 측정 표식이 붙은 전환마다 GUI의 기존 Info 채널에 최대 한 줄을 남깁니다(시계를 읽지 못하거나 기록 호출이 실패하면 줄이 없습니다). 같은 항목이 Zoom 빠른 시작도 함께 적용합니다. 실차 수치는 다음 주행의 SAVE LOGS에서 확인합니다. | `patches/uiprobe.js`, `patches/ui_transitions.py`, `patches/zoom_hold.js`, `tests/ui_transitions_test.js`, `tests/zoom_hold_test.js` |
+| G1-15 | 순정 화면 전환의 준비 시간과 콜백 간격 측정 | `uiprobe`를 기본 설치합니다. 측정 표식이 붙은 전환마다 GUI의 기존 Info 채널에 최대 한 줄을 남깁니다(시계를 읽지 못하거나 기록 호출이 실패하면 줄이 없습니다). 실차 수치는 다음 주행의 SAVE LOGS에서 확인합니다. | `patches/uiprobe.js`, `patches/ui_transitions.py`, `tests/ui_transitions_test.js` |
 | G1-16 | Android Auto에서 순정 화면으로 나올 때 목적 화면을 빨리 표시 | `aafade`를 기본 설치합니다. 확인된 네 방향(엔터테인먼트, 애플리케이션, 홈, 통화)의 예외에 순정 Fadeover를 지정했습니다. 종료 대기 방향은 순정 그대로 둡니다. CSS 이벤트를 재현하면 완료까지 400→200 ms입니다. 체감과 영상 표면 전환은 실차 확인 대상입니다. | `patches/ui_transitions.py`, [루트 README](../README.md)의 화면 전환 설명 |
 | G1-17 | 시동 뒤 휴대폰의 블루투스 연결을 기다리는 시간 줄이기 | **구현**(기본 꺼짐, 항목 `btfast`): 순정 설정값 `incomingConnTimeout`을 순정 설정 서비스로 5000→2000 ms로 바꿉니다. USB 최상위에 빈 파일 `CMUTUNE-BTFAST`가 있을 때만 켜집니다. 실차 미검증 | 아래 "휴대폰 연결 대기", `car/btfast-set.c`, `tests/btfast_stock_test.sh` |
 | G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
 | G1-1c | SiriusXM을 끈 상태에서 음성 서비스 시작 지연 없애기 | **구현**(1.2.4, 선택 항목 `xmvoice`): 위성 라디오 음성 플러그인 두 개의 이름을 바꿔 로더가 읽지 않게 함. 실차 미검증 | 아래 "음성 서비스 시작 지연", `car/lib.sh` `hide_state` |
-| G1-7 | 부팅 단축 | 부팅 기록기 구현. Zoom 빠른 시작을 `uiprobe` 항목에 포함(2026-12-28, 실차 미검증): 홈 우선 메시지 보류·지연 앱, 시동 영상 1초·평면 로고. 시각과 CPU 줄은 [car/README.md](../car/README.md)에 있습니다. | `car/profiler.sh`, `patches/zoom_hold.js`, `patches/zoom_video.py` |
+| G1-7 | 부팅 단축 | `uiprobe`에 Zoom 시동 영상 1초·평면 로고를 포함했습니다. 실제 부팅 시간은 아직 측정하지 않았습니다. 시각과 CPU 줄은 [car/README.md](../car/README.md)에 있습니다. | `car/profiler.sh`, `patches/zoom_video.py` |
 | G1-8 | 메모리 여유 확대 | 기준선 1회분 확보(여유 약 176 MB) | [tools/README.md](../tools/README.md) |
 | G1-9 후보 | CPU 코어 재배치 | 근거 확인([tools/README.md](../tools/README.md) "Service Manager 동작 규칙"). 부팅 3분간 CPU: Opera 21 s, ffxread01 11.5 s, VBS 9.2 s, **jciCARPLAY 9.0 s**, vim_app 8.1 s, natp 7.9 s. CarPlay 끄기는 소유자 판단으로 하지 않음(과함). 코어 이동만 후보 | - |
 | G3-2 | 노브가 목록 끝에서 처음으로 돌아오기 | **구현**(2026-12-09, 1단계에 항상 켜짐, 메뉴 선택 없음): 커맨더 노브로 마지막 항목에서 한 칸 더 내려가면 첫 (고릴 수 있는) 항목으로, 첫 항목에서 한 칸 더 올라가면 마지막으로 돌아옵니다. 홈 메인 메뉴의 동전 5개와 공용 목록 컨트롤(`List2Ctrl.js`, 앱 약 30곳이 사용). 누른 채 기다리는 자동 스크롤과 메인 메뉴의 빠른 틸트는 끝에서 멈춥니다(순정대로). 실차 미검증 | 아래 "노브 랩", `patches/list2_wrap.py`, `patches/mainmenu_wrap.py`, `tests/list2_wrap_test.js`, `tests/mainmenu_wrap_test.js` |
@@ -69,25 +69,22 @@ AutoX System Tools의 Zoom Zoom에서 아이디어를 가져와, 독점 코드·
 순정 파일로 직접 구현했습니다. 기존 `uiprobe` 항목이 `GuiFramework.js`를 이미 쓰므로
 그 항목의 레시피에 함께 넣었습니다(별도 메뉴 항목은 만들지 않음).
 
-- **홈 우선 표시**: `GuiFramework.js`의 `routeMmuiMsg`에서 `initGuiCalled` 뒤 HomeScreen이 안정될 때까지
-  system/common 외 앱의 데이터 `msg`는 보류하고, HomeScreen이 뜨기 전 다른 앱의 비Idle `ctxtChg`와
-  `focusStack`은 잠시 보관만 합니다. HomeScreen이 화면에 1초 안정되면 보류 메시지를 재생합니다.
-  vdt·schedmaint·idm·ecoenergy의 데이터는 첫 실제 사용까지 보류합니다. **Android Auto와 CarPlay는
-  일부러 지연 앱에서 뺐습니다** — 무선 AA 시작과 화면을 늦추지 않기 위해서입니다.
-  실패 안전: 30초 안에 HomeScreen이 없거나 HomeScreen 뒤 12초 동안 표시되지 않으면 버린 항목까지
-  원래 순서대로 재생하고, 내부 오류 시에는 즉시 모든 보류 메시지를 재생합니다.
+- **화면 전환**: 홈 화면을 거치지 않고 오디오 화면으로 시작하는 기록이 있습니다.
+  홈 화면까지 메시지를 보류한 모의 시험에서 후진 카메라와 Android Auto 전환이 누락됐습니다.
+  따라서 앱 메시지와 화면 전환은 순정 순서로 처리합니다.
 - **시동 영상 1초**: 순정 `TranLogo.ivf`(5초, 24 fps 120장)의 앞 24장(193,480바이트)만 남깁니다.
   결과 md5는 순정 파일에서 계산한 `c42f3174…`입니다. `car/lib.sh`의 `trim_edit`(레시피 종류 `trim`)이
   차 안에서 stock 파일을 잘라 만들고 md5로 확인합니다.
 - **평면 로고**: 순정 `newLoopLogo.ivf`(스피너 포함)를 순정 `LoopLogo.ivf`(151,428바이트)로 바꿉니다.
   `copy_edit`(레시피 종류 `copy`)가 차 안에서 복사하고 원본·소스 md5를 확인합니다. 두 파일 모두
   백업·기록·원자적 교체·`REMOVE`·부팅 롤백은 기존 대상 경로를 그대로 씁니다.
-- **검증**: `tests/zoom_hold_test.js`가 홈 우선 보류/재생, 지연 앱 열기, 사용자 조작 시 즉시 해제,
-  두 실패 안전, 중단 시 복구를 확인합니다. `tests/ui_transitions_test.js`·`tests/ui_es5_test.js`가
-  기존 계측·전환 순서와 ES5 문법을 확인합니다. `tests/recipe_test.sh`·`tests/car_fixture_test.sh`가
+- **제거 주의**: 영상 변경을 모르는 구버전 USB로 제거하면 원본 백업이 사라질 수 있습니다.
+  반드시 이 버전의 USB로 먼저 `REMOVE`하십시오.
+- **검증**: `tests/ui_transitions_test.js`는 도착 시각 기록을 제외한 메시지 처리 함수 전체를
+  순정과 대조합니다. `tests/recipe_test.sh`·`tests/car_fixture_test.sh`가
   두 영상 변환과 백업·원복을 확인합니다.
 - **차에서 볼 것**: 첫 화면이 더 빨리 뜨는지와 첫 10초 동안 다른 앱 데이터가 모두 도착하는지,
-  Android Auto·CarPlay 연결이 홈 우선 표시 뒤 지연되지 않는지, 역방향·통화·알림 화면 전환이
+  Android Auto·CarPlay 연결이 지연되지 않는지, 후진·통화·알림 화면 전환이
   정상인지, 시동 영상 뒤 검은 화면이나 멈춘 로고가 없는지. 아직 실차 미검증입니다.
 
 ### 음성 서비스 시작 지연 (2026-11-14, 항목 `xmvoice`)
@@ -124,7 +121,7 @@ MMUI 등록, 음성 플러그인, 마스터 목록과 차량 상태 인덱스는
 - **로고:** `TranLogo.ivf`는 초당 24장, 120장입니다. `sm.conf`의 `quicktranlogo`는
   `LoopLogo.ivf`를 지정합니다. `newLoopLogo.ivf`를 바꿔도 이 경로에는 영향이 없습니다.
   순정 영상만으로 길이를 줄일 수 있어도 마지막 프레임이 GUI 준비 완료를 뜻하지 않습니다.
-  `DisposeIntroVideo`와 실제 표시 완료, 부팅 중 후진·통화 전환을 함께 검증하기 전에는 유지합니다.
+  `DisposeIntroVideo`와 실제 표시 완료, 부팅 중 후진·통화 전환을 함께 확인하십시오.
 - **글꼴:** `/etc/profile`은 `/jci/fonts/CHN`, `/jci/opera/run-Opera`는 `/jci/fonts`를 지정합니다.
   CHN의 Tipperary 기본·굵게·중간 굵기 세 파일은 문자표에 한글 완성형이 하나도 없습니다.
   `MYingHei_CP949-B_C`, `TC-SC-J-K`, `TC-SC-J-K_bold`에는 각각 11,172자가 있습니다.

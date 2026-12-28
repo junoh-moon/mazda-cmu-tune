@@ -1419,20 +1419,25 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.a2dp_drops(), [])
         self.assertEqual(self.bca_disconnects(), [])
 
-    def test_a2dp_window_closes_100_s_after_activation(self):
+    def test_a2dp_window_closes_100_s_after_its_connection(self):
+        """A connection made while AA runs gets 100 s from its own connection, not from activation."""
         self.a2dp_session()
-        self.advance(91)
+        self.advance(20)
         self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_fence()
+        self.advance(90)  # +110 s: past activation+100, connection+90
         self.bca_cmd("btmusic 3")
         self.bca_fence()
-        self.advance(9.5)
+        self.advance(5)  # +115: quiet 5 s, window not closed yet
+        self.assertNotIn("a2dp_idle", self.log())
+        self.advance(6)  # +121: connection+101, quiet 11 s
         self.logged("a2dp_idle decision=keep why=window")
-        self.advance(3)
         self.assertEqual(self.a2dp_drops(), [])
         self.assertEqual(self.bca_disconnects(), [])
 
     def test_a2dp_new_connections_in_the_session(self):
-        """A connection made while AA runs gets the same rule; at most two drops a session."""
+        """A connection made while AA runs gets its own window and quiet rule; one drop per connection,
+        including repeated power-resume reconnects."""
         self.a2dp_session()
         self.advance(20)
         for n in range(3):
@@ -1440,12 +1445,122 @@ class Trial(unittest.TestCase):
             self.bca_cmd("btmusic 3")
             self.bca_fence()
             self.advance(10.5)
-            if n < 2:
-                wait_for(lambda: len(self.a2dp_drops()) == n + 1)
+            wait_for(lambda: len(self.a2dp_drops()) == n + 1)
             self.bca_cmd("signal 2 6 7 103 -")
         self.logged("bca service=2 status=6 device=7")
-        self.assertEqual(len(self.a2dp_drops()), 2)
+        self.assertEqual(len(self.a2dp_drops()), 3)
+        self.assertEqual(self.bca_disconnects(), ["2/7", "2/7", "2/7"])
+
+    def test_a2dp_reconnect_after_power_resume_drops_when_quiet(self):
+        """6de43dd6: after ACC-off/on with AA still connected, music (2) reconnected at 5,249.2 s
+        (5249223 bca service=2 status=3 device=1; 5249452 btmusic player=1) long after activation, after an
+        earlier drop and after earlier AA music (4813015 stream_stop n=4). The new connection gets its own
+        window and AA music baseline, so it can be dropped when quiet."""
+        aac = self.root / "waa-aac"
+        aac.mkdir()
+        (aac / "state").write_text("start_ms=3210 playing_ms=3300 starts=1\n")
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"], quiet=10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.advance(3.5)
+        self.bca_cmd("signal 2 6 7 103 -")
+        self.bca_fence()
+        self.advance(120)
+        (aac / "state").write_text("start_ms=5424 playing_ms=5500 starts=2\n")
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 1")
+        self.bca_fence()
+        self.advance(9)
+        self.assertEqual(len(self.a2dp_drops()), 1)
+        self.advance(1.5)
+        wait_for(lambda: len(self.a2dp_drops()) == 2)
         self.assertEqual(self.bca_disconnects(), ["2/7", "2/7"])
+
+    def test_a2dp_reconnect_playing_is_kept(self):
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"], quiet=10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.advance(3.5)
+        self.bca_cmd("signal 2 6 7 103 -")
+        self.bca_fence()
+        self.advance(120)
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 2")
+        self.bca_fence()
+        self.logged("a2dp_idle decision=keep why=played")
+        self.advance(12)
+        self.assertEqual(len(self.a2dp_drops()), 1)
+        self.assertEqual(self.bca_disconnects(), ["2/7"])
+
+    def test_a2dp_reconnect_aa_music_after_the_connection_is_kept(self):
+        aac = self.root / "waa-aac"
+        aac.mkdir()
+        (aac / "state").write_text("start_ms=3210 playing_ms=3300 starts=1\n")
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"], quiet=10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.advance(3.5)
+        self.bca_cmd("signal 2 6 7 103 -")
+        self.bca_fence()
+        self.advance(20)
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 1")
+        self.bca_fence()
+        self.advance(2)
+        (aac / "state").write_text("start_ms=5424 playing_ms=5500 starts=2\n")
+        self.advance(10)
+        self.logged("a2dp_idle decision=keep why=aa-media")
+        self.assertEqual(len(self.a2dp_drops()), 1)
+        self.assertEqual(self.bca_disconnects(), ["2/7"])
+
+    def test_a2dp_reconnect_keeps_aa_music_already_flowing(self):
+        """AA music can already be playing when A2DP reconnects (start_ms did not change after the
+        connection): the preload's aac_bytes keeps rising while it plays, and the connection is kept."""
+        aac = self.root / "waa-aac"
+        aac.mkdir()
+        (aac / "state").write_text("start_ms=3210 playing_ms=3300 starts=1 aac_bytes=1000\n")
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"], quiet=10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.advance(3.5)
+        self.bca_cmd("signal 2 6 7 103 -")
+        self.bca_fence()
+        self.advance(20)
+        (aac / "state").write_text("start_ms=5424 playing_ms=5500 starts=2 aac_bytes=2000\n")
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 1")
+        self.bca_fence()
+        self.advance(2)
+        (aac / "state").write_text("start_ms=5424 playing_ms=5500 starts=2 aac_bytes=20000\n")
+        self.advance(10)
+        self.logged("a2dp_idle decision=keep why=aa-media")
+        self.assertEqual(len(self.a2dp_drops()), 1)
+        self.assertEqual(self.bca_disconnects(), ["2/7"])
+
+    def test_a2dp_reconnect_after_played_is_dropped_when_quiet(self):
+        """A connection kept because the player was playing does not close the next connection."""
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 2"])
+        self.logged("a2dp_idle decision=keep why=played")
+        self.advance(20)
+        self.bca_cmd("signal 2 6 7 103 -")
+        self.bca_fence()
+        self.bca_cmd("signal 2 3 7 100 -")
+        self.bca_cmd("btmusic 1")
+        self.bca_fence()
+        self.advance(10.5)
+        wait_for(lambda: len(self.a2dp_drops()) == 1)
+        self.assertEqual(self.bca_disconnects(), ["2/7"])
+
+    def test_a2dp_duplicate_connected_row_keeps_its_connection_state(self):
+        """A repeated status 3 for the same device (only result differs) is not a new connection: no
+        second request after one was already sent."""
+        self.a2dp_session(["signal 2 3 7 100 -", "btmusic 3"], quiet=10.5)
+        self.logged("bca_drop service=2 device=7 sent=1")
+        self.advance(3.5)
+        self.logged("a2dp_idle result=no-change")
+        self.bca_cmd("signal 2 3 7 101 -")
+        self.logged("bca service=2 status=3 device=7 result=101")
+        self.bca_cmd("btmusic 1")
+        self.bca_fence()
+        self.advance(12)
+        self.assertEqual(len(self.a2dp_drops()), 1)
+        self.assertEqual(self.bca_disconnects(), ["2/7"])
 
     def test_a2dp_kept_once_aa_music_started(self):
         """The preload's AAC Start of this session (state start_ms above the one at the activation) is AA

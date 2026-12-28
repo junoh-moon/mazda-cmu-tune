@@ -861,32 +861,42 @@ int bca_aa_drop(unsigned service, unsigned device)
 
 /* Music (2) of the AA phone goes early only while the phone's player is quiet (mazda-bt/AIDLE-PLAN.md): the
    stock drops it at the phone's AA pairing request (~121 s), and a drop while music plays or has just paused
-   (the phone keeps A2DP open about 3 s) stops the player. Within 100 s of the activation, before any player
-   status 2 or AA music (the preload's AAC Start) in the session: the player status received since this
-   connection is not 2 and 10 s have passed since it last changed and since the connection. Once per
-   connection, twice a session; no retry, the stock's own drop stays. Off with WAA_A2DP_IDLE=0. */
+   (the phone keeps A2DP open about 3 s) stops the player. Within 100 s of the connection (or of the activation
+   if it was already connected then), before any player status 2 or AA music (the preload's AAC Start or rising
+   media bytes) since that connection: the player status received since this connection is not 2 and 10 s have
+   passed since it last changed and since the connection. A music connection made later in the session (after the car powers
+   off and on while AA stays connected) opens its own window and baselines. Once per connection; no retry, the
+   stock's own drop stays. Off with WAA_A2DP_IDLE=0. */
 enum { A2DP_QUIET_MS = 10000, A2DP_WINDOW_MS = 100000, A2DP_RESULT_MS = 3000 };
 static struct {
     unsigned ps, dev; /* ps: player status since this connection, 0 none */
-    int up, tried, drops, closed, played;
-    int64_t ps_at, up_at, sent_at;
-    long long aac; /* the preload's start_ms at the activation */
+    int up, tried, closed, played;
+    int64_t ps_at, up_at, win_at, sent_at;
+    long long aac, bytes; /* the preload's start_ms and media bytes at the activation or this connection */
 } ai;
+
+static void a2dp_aac_mark(void)
+{
+    ai.aac = ai.bytes = 0;
+    if (!ai.closed)
+        stream_aac_progress(&ai.aac, &ai.bytes);
+}
 
 static void a2dp_close(const char *why, int64_t now)
 {
     ai.closed = 1;
-    if (ai.up && ai.dev == d.offer_device && !ai.drops)
+    if (ai.up && ai.dev == d.offer_device && !ai.tried)
         note("a2dp_idle decision=keep why=%s at_ms=%lld", why, (long long)(now - d.connected_at));
 }
 
 static int64_t a2dp_due(void)
 {
-    int64_t due = ai.sent_at ? ai.sent_at + A2DP_RESULT_MS : 0, end = d.connected_at + A2DP_WINDOW_MS;
+    int64_t due = ai.sent_at ? ai.sent_at + A2DP_RESULT_MS : 0;
     if (d.connected_at && !ai.closed && ai.played)
         return d.connected_at;
     if (!d.connected_at || ai.closed || !ai.up || ai.dev != d.offer_device)
         return due;
+    int64_t end = ai.win_at + A2DP_WINDOW_MS;
     int64_t t = ai.ps && ai.ps != 2 && !ai.tried ? (ai.ps_at > ai.up_at ? ai.ps_at : ai.up_at) + A2DP_QUIET_MS : end;
     t = t < end ? t : end;
     return due && due < t ? due : t;
@@ -901,31 +911,39 @@ static void a2dp_check(int64_t now)
     }
     if (!d.connected_at || ai.closed)
         return;
-    if (ai.played || now >= d.connected_at + A2DP_WINDOW_MS) {
+    if (ai.played || now >= ai.win_at + A2DP_WINDOW_MS) {
         a2dp_close(ai.played ? "played" : ai.ps ? "window" : "no-status", now);
         return;
     }
     int64_t quiet = now - (ai.ps_at > ai.up_at ? ai.ps_at : ai.up_at);
     if (!ai.up || ai.dev != d.offer_device || ai.tried || !ai.ps || ai.ps == 2 || quiet < A2DP_QUIET_MS)
         return;
-    if (stream_aac_start_ms() > ai.aac) {
+    long long start, bytes;
+    stream_aac_progress(&start, &bytes);
+    if (start > ai.aac || bytes > ai.bytes) { /* a new AAC Start or media still flowing since this connection */
         a2dp_close("aa-media", now);
         return;
     }
     ai.tried = 1;
     ai.sent_at = bca_aa_drop(2, ai.dev) ? now : 0; /* before the decision row: a flash write can stall */
     note("a2dp_idle decision=drop at_ms=%lld quiet_ms=%lld", (long long)(now - d.connected_at), (long long)quiet);
-    ai.closed = ++ai.drops >= 2;
+    ai.closed = 1;
 }
 
 void a2dp_row(unsigned status, unsigned device)
 {
     int64_t now = wpp_now_ms();
-    if (status == 3 && !(ai.up && ai.dev == device)) {
+    int newconn = status == 3 && !(ai.up && ai.dev == device);
+    if (newconn) {
         ai.up_at = now;
-        ai.tried = 0;
+        ai.tried = ai.played = 0;
+        ai.closed = !strcmp(setting("WAA_A2DP_IDLE", "1"), "0");
+        if (d.connected_at) { /* a new connection in a live session: its own window and AA-music baseline */
+            ai.win_at = now;
+            a2dp_aac_mark();
+        }
     }
-    if (status != 3 || !(ai.up && ai.dev == device))
+    if (status != 3 || newconn)
         ai.ps = 0; /* a disconnect brings no player status: the last one is not the next connection's */
     ai.up = status == 3;
     ai.dev = device;
@@ -980,10 +998,10 @@ static void observe_activation(const struct receiver *s)
     if (!d.connected_at) {
         d.connected_at = now;
         bca_aa_drop_connected(); /* bus.c: 4/6 already connected when AA started */
-        ai.drops = 0;
         ai.played = ai.up && ai.ps == 2 && ai.dev == d.offer_device;
         ai.closed = !strcmp(setting("WAA_A2DP_IDLE", "1"), "0");
-        ai.aac = ai.closed ? 0 : stream_aac_start_ms(); /* decided on the loop's timer, after queued signals */
+        ai.win_at = now;
+        a2dp_aac_mark(); /* decided on the loop's timer, after queued signals */
         if (!d.starting)
             stream_accepted(); /* H2: the accept first seen here (no "starting" state was observed) */
         stream_connected(); /* G2: a CONNECTED wireless session clears the saved misses now, not at its end */

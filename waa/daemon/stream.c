@@ -1678,14 +1678,18 @@ void stream_session_end(int accepted, int connected, const char *session)
         note("end_log_sync_failed errno=%d", errno);
 }
 
-long long stream_aac_start_ms(void)
+void stream_aac_progress(long long *start_ms, long long *bytes)
 {
     char buf[4096], path[256];
-    long long v = 0;
+    long long s = 0, a = 0, p = 0;
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
-    if (read_text(path, buf, sizeof buf) <= 0 || field(buf, "start_ms", &v))
-        v = 0;
-    return v;
+    if (read_text(path, buf, sizeof buf) > 0) {
+        field(buf, "start_ms", &s);
+        field(buf, "aac_bytes", &a);
+        field(buf, "pcm_bytes", &p);
+    }
+    *start_ms = s;
+    *bytes = a + p;
 }
 
 void stream_end_reread(void)

@@ -14,6 +14,8 @@ import argparse, hashlib, json, os, re, shutil, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION = '1.2.21'
+sys.path.insert(0, os.path.join(REPO, 'patches'))
+import zoom_video as zv
 # Meters: the app folder is linked into the GUI apps directory (manifest kind "link")
 METERS_LINK = ('meters', '/jci/gui/apps/_cmumeters', 'link', '/data_persist/cmu-tune/meters/gui/_cmumeters')
 
@@ -62,6 +64,8 @@ TARGETS = [  # item, target, recipe kind, recipe, oracle (host patcher) output n
     ('logquiet', '/jci/gui/common/js/logDefaults.js', 'text', 'logdefaults.txt', 'logDefaults.js'),
     ('uiprobe', '/jci/gui/framework/js/GuiFramework.js', 'text', 'uiprobe-fw.txt', 'GuiFramework.js'),
     ('uiprobe', '/jci/gui/common/transitions/js/Transitions.js', 'text', 'uiprobe-trans.txt', 'Transitions.js'),
+    ('uiprobe', '/jci/resources/TranLogo.ivf', 'trim', 'tranlogo.trim', 'TranLogo.ivf'),
+    ('uiprobe', '/jci/resources/newLoopLogo.ivf', 'copy', 'looplogo.copy', 'newLoopLogo.ivf'),
     ('aafade', '/jci/gui/common/transitions/js/TransitionsGen.js', 'text', 'aafade.txt', 'TransitionsGen.js'),
     # the Wi-Fi start asks CMU TUNE's selector which wl12xx module to load (patches/radio_select.py)
     ('radio', '/jci/scripts/start_wifi.sh', 'text', 'startwifi.txt', 'start_wifi.sh'),
@@ -102,7 +106,9 @@ def main():
            'Log.js': os.path.join(a.rootfs, 'jci/gui/framework/js/Log.js'),
            'logDefaults.js': os.path.join(a.rootfs, 'jci/gui/common/js/logDefaults.js'),
            'start_wifi.sh': os.path.join(a.rootfs, 'jci/scripts/start_wifi.sh'),
-           'check-config.sh': os.path.join(a.rootfs, 'jci/scripts/check-config.sh')}
+           'check-config.sh': os.path.join(a.rootfs, 'jci/scripts/check-config.sh'),
+           'TranLogo.ivf': os.path.join(a.rootfs, 'jci/resources/TranLogo.ivf'),
+           'newLoopLogo.ivf': os.path.join(a.rootfs, 'jci/resources/newLoopLogo.ivf')}
     for name in ('sm.conf', 'sm_WCP.conf'):
         run(py + [os.path.join(REPO, 'tools/sm_optimize.py'), src[name], os.path.join(REPO, 'profiles/phase1.json'),
                   os.path.join(oracle, name)])
@@ -124,17 +130,26 @@ def main():
     run(py + [os.path.join(REPO, 'patches/syslog_rules.py'), src['rules.xml'], os.path.join(oracle, 'rules.xml')])
     for name in ('Log.js', 'logDefaults.js'):
         run(py + [os.path.join(REPO, 'patches/gui_log_quiet.py'), name, src[name], os.path.join(oracle, name)])
-    for item, target, _, _, name in TARGETS:
-        if item in ('uiprobe', 'aafade'):
+    for item, target, kind, _, name in TARGETS:
+        if item in ('uiprobe', 'aafade') and kind == 'text':
             src[name] = os.path.join(a.rootfs, target.lstrip('/'))
             run(py + [os.path.join(REPO, 'patches/ui_transitions.py'), src[name], os.path.join(oracle, name)])
     run(['node', os.path.join(REPO, 'tests/ui_transitions_test.js'), a.rootfs, oracle])
+    run(['node', os.path.join(REPO, 'tests/zoom_hold_test.js'), os.path.join(oracle, 'GuiFramework.js')])
     # a real ES5 parse of the five generated GUI files (acorn inside node, hence --expose-internals)
     run(['node', '--expose-internals', os.path.join(REPO, 'tests/ui_es5_test.js'), a.rootfs, oracle])
     run(py + [os.path.join(REPO, 'patches/radio_select.py'), src['start_wifi.sh'], os.path.join(oracle, 'start_wifi.sh'),
               src['check-config.sh'], os.path.join(oracle, 'check-config.sh')])
     run(['node', os.path.join(REPO, 'tests/gui_log_quiet_test.js'), src['Log.js'], src['logDefaults.js'],
          os.path.join(oracle, 'Log.js'), os.path.join(oracle, 'logDefaults.js')])
+    if md5(src['TranLogo.ivf']) != zv.TRAN_ORIG_MD5 or md5(src['newLoopLogo.ivf']) != zv.NEWLOOP_ORIG_MD5 or \
+            md5(os.path.join(a.rootfs, 'jci/resources/LoopLogo.ivf')) != zv.LOOP_SRC_MD5:
+        raise SystemExit('Zoom: the stock boot videos are not the pinned NA 74.00.324A files')
+    with open(os.path.join(oracle, 'TranLogo.ivf'), 'wb') as f:
+        f.write(open(src['TranLogo.ivf'], 'rb').read()[:zv.TRAN_SIZE])
+    shutil.copyfile(os.path.join(a.rootfs, 'jci/resources/LoopLogo.ivf'), os.path.join(oracle, 'newLoopLogo.ivf'))
+    if md5(os.path.join(oracle, 'TranLogo.ivf')) != zv.TRAN_NEW_MD5 or md5(os.path.join(oracle, 'newLoopLogo.ivf')) != zv.LOOP_SRC_MD5:
+        raise SystemExit('Zoom: generated boot videos differ from the pinned results')
 
     # the car-side editors must reproduce the oracle byte for byte (also: tests/recipe_test.sh)
     for f in ('menu', 'lib.sh', 'profiler.sh', 'boot.sh', 'touch.sh', 'aatouch.sh', 'drivetouch.sh', 'radio-pick', 'smedit.awk', 'textedit.awk', 'legacy.txt'):
@@ -148,6 +163,12 @@ def main():
         if kind == 'bin':   # the car's own function, sourced from the packaged lib.sh
             r = subprocess.run(['sh', '-c', '. "$1" && bin_edit "$2" "$3" "$4" >&2', 'bin_edit', os.path.join(out, 'lib.sh'),
                                 rec, src[name], res], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        elif kind == 'trim':
+            r = subprocess.run(['sh', '-c', '. "$1" && trim_edit "$2" "$3" "$4" >&2', 'trim_edit', os.path.join(out, 'lib.sh'),
+                                rec, src[name], res], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        elif kind == 'copy':
+            r = subprocess.run(['sh', '-c', '. "$1" && copy_edit "$2" "$3" "$4" "$5" >&2', 'copy_edit', os.path.join(out, 'lib.sh'),
+                                rec, src[name], res, a.rootfs], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         else:
             editor = os.path.join(out, 'smedit.awk' if kind == 'sm' else 'textedit.awk')
             args = [src[name], src[name]] if kind == 'sm' else [src[name]]
@@ -165,7 +186,7 @@ def main():
     with open(os.path.join(out, 'stock-md5.txt'), 'w') as s:
         s.write('# target stock_md5 (this car / stock rootfs)\n')
         for item, target, kind, recipe, name in TARGETS:
-            if recipe in ('list2wrap.txt', 'mainmenuwrap.txt'):
+            if recipe in ('list2wrap.txt', 'mainmenuwrap.txt') or kind in ('trim', 'copy'):
                 s.write(f'{target} {md5(src[name])}\n')
 
     with open(os.path.join(out, 'manifest.txt'), 'w') as m:

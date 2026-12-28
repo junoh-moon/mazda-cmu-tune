@@ -137,6 +137,31 @@ for b in noradio.bin:jci/mmui/uia/libjciuiasystem.so:libjciuiasystem.so cpidle.b
     be "$T/bin/r3" "$ROOTFS/$t" "$T/bin/o3"; refused $? 'result differs from the pinned md5' "[bin] $r: a result other than the pinned one refused"
     if [ -e "$T/bin/o1" ] || [ -e "$T/bin/o2" ] || [ -e "$T/bin/o3" ]; then bad "[bin] $r: a refused edit left a file"; else ok "[bin] $r: refused edits write nothing"; fi
 done
+# trim/copy edits of stock files (item uiprobe Zoom): the car functions give the oracle's result,
+# wrong sizes or wrong source/input files are refused and leave nothing.
+rm -rf "$T/vid"; mkdir -p "$T/vid"
+if sh -c '. "$1" && trim_edit "$2" "$3" "$4"' sh "$REPO/car/lib.sh" "$T/rec/tranlogo.trim" \
+        "$ROOTFS/jci/resources/TranLogo.ivf" "$T/vid/TranLogo.ivf" > "$T/err" 2>&1; then
+    same "$T/vid/TranLogo.ivf" "$PAY/TranLogo.ivf" "[trim] TranLogo.ivf gives the oracle's 1 s intro"
+    [ "$(($(wc -c < "$T/vid/TranLogo.ivf")))" = 193480 ] && ok "[trim] TranLogo.ivf is 193480 bytes" || bad "[trim] TranLogo.ivf size"
+else bad "[trim] TranLogo.ivf failed ($(head -c 200 "$T/err"))"; fi
+sh -c '. "$1" && trim_edit "$2" "$3" "$4"' sh "$REPO/car/lib.sh" "$T/rec/tranlogo.trim" \
+    "$ROOTFS/jci/resources/LoopLogo.ivf" "$T/vid/bad1" > "$T/err" 2>&1; refused $? 'not the pinned stock file' "[trim] another stock file refused"
+awk '$1 == "size" {$2 = $2 + 1} {print}' "$T/rec/tranlogo.trim" > "$T/vid/bad.trim"
+sh -c '. "$1" && trim_edit "$2" "$3" "$4"' sh "$REPO/car/lib.sh" "$T/vid/bad.trim" \
+    "$ROOTFS/jci/resources/TranLogo.ivf" "$T/vid/bad2" > "$T/err" 2>&1; refused $? 'result differs from the pinned md5' "[trim] wrong size refused"
+[ ! -e "$T/vid/bad1" ] && [ ! -e "$T/vid/bad2" ] && ok "[trim] refused edits write nothing" || bad "[trim] refused edit wrote a file"
+if sh -c '. "$1" && copy_edit "$2" "$3" "$4" "$5"' sh "$REPO/car/lib.sh" "$T/rec/looplogo.copy" \
+        "$ROOTFS/jci/resources/newLoopLogo.ivf" "$T/vid/newLoopLogo.ivf" "$ROOTFS" > "$T/err" 2>&1; then
+    same "$T/vid/newLoopLogo.ivf" "$PAY/newLoopLogo.ivf" "[copy] newLoopLogo.ivf gives the oracle's plain logo"
+else bad "[copy] newLoopLogo.ivf failed ($(head -c 200 "$T/err"))"; fi
+sh -c '. "$1" && copy_edit "$2" "$3" "$4" "$5"' sh "$REPO/car/lib.sh" "$T/rec/looplogo.copy" \
+    "$ROOTFS/jci/resources/LoopLogo.ivf" "$T/vid/bad3" "$ROOTFS" > "$T/err" 2>&1; refused $? 'not the pinned stock file' "[copy] another target file refused"
+mkdir -p "$T/vid/root/jci/resources"; cp "$ROOTFS/jci/resources/TranLogo.ivf" "$T/vid/root/jci/resources/LoopLogo.ivf"
+sh -c '. "$1" && copy_edit "$2" "$3" "$4" "$5"' sh "$REPO/car/lib.sh" "$T/rec/looplogo.copy" \
+    "$ROOTFS/jci/resources/newLoopLogo.ivf" "$T/vid/bad4" "$T/vid/root" > "$T/err" 2>&1; refused $? 'source differs from the pinned md5' "[copy] wrong LoopLogo source refused"
+[ ! -e "$T/vid/bad3" ] && [ ! -e "$T/vid/bad4" ] && ok "[copy] refused edits write nothing" || bad "[copy] refused edit wrote a file"
+
 # probation needle (car/profiler.sh ui_complete) pins BaseApp.js:<line> of the stock file. Read it from the script.
 needle=$(grep -a 'needle="GUI_FRAMEWORK' "$REPO/car/profiler.sh" | head -n 1)
 nfile=$(printf '%s\n' "$needle" | sed -n 's/.*(\([A-Za-z_]*\.js\):\([0-9][0-9]*\) ).*/\1/p')

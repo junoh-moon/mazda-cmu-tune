@@ -59,6 +59,8 @@ mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one i
 cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
 cp "$ROOTFS/jci/vui/plugins/vui_plugin_satradio.so" "$ROOTFS/jci/vui/plugins/vui_plugin_xmaudio.so" "$F/jci/vui/plugins/"
+mkdir -p "$F/jci/resources"   # the boot videos (item uiprobe Zoom)
+cp -p "$ROOTFS/jci/resources/TranLogo.ivf" "$ROOTFS/jci/resources/newLoopLogo.ivf" "$ROOTFS/jci/resources/LoopLogo.ivf" "$F/jci/resources/"
 cp "$ROOTFS/etc/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
 echo "123.45 100.00" > "$F/proc/uptime"
 echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
@@ -67,7 +69,7 @@ head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
 # private copy of the package: failure tests break recipes, never the shared out/cmutune
 mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
-for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/gui/common/controls/List2/js/List2Ctrl.js jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
+for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/gui/common/controls/List2/js/List2Ctrl.js jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh jci/resources/TranLogo.ivf jci/resources/newLoopLogo.ivf jci/resources/LoopLogo.ivf; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
 done
 export CMUTUNE_ROOT=$F
@@ -122,6 +124,8 @@ for p in $GUI_FILES; do
         '[ "$(m5 "$F/$p")" = "$(want "/$p")" ] && cmp -s "$F/data_persist/cmu-tune/backup/$(echo "$p" | sed "s@/@__@g").orig" "$ORIG/$p"'
 done
 check 'UI items on in the menu' 'echo "$o" | grep -q "^uiprobe   : on" && echo "$o" | grep -q "^aafade    : on"'
+TR=$F/jci/resources/TranLogo.ivf; NL=$F/jci/resources/newLoopLogo.ivf; LP=$F/jci/resources/LoopLogo.ivf
+check 'phase1 on: Zoom boot videos (1 s intro and plain logo, originals backed up, LoopLogo untouched)' '[ "$(m5 "$TR")" = "$(want /jci/resources/TranLogo.ivf)" ] && [ "$(m5 "$NL")" = "$(want /jci/resources/newLoopLogo.ivf)" ] && [ "$(($(wc -c < "$TR")))" = 193480 ] && cmp -s "$LP" "$ROOTFS/jci/resources/LoopLogo.ivf" && cmp -s "$F/data_persist/cmu-tune/backup/jci__resources__TranLogo.ivf.orig" "$ORIG/jci/resources/TranLogo.ivf" && cmp -s "$F/data_persist/cmu-tune/backup/jci__resources__newLoopLogo.ivf.orig" "$ORIG/jci/resources/newLoopLogo.ivf"'
 RX=$F/etc/syslog-ng/rules/rules.xml
 check 'phase1 on: CMU TUNE rules in the log pattern database (pinned result, mode kept, original kept)' '[ "$(m5 "$RX")" = "$(want /etc/syslog-ng/rules/rules.xml)" ] && grep -q "cmutune-useless-hub2" "$RX" && [ "$(stat -c %a "$RX")" = "$(stat -c %a "$ORIG/etc/syslog-ng/rules/rules.xml")" ] && cmp -s "$F/data_persist/cmu-tune/backup/etc__syslog-ng__rules__rules.xml.orig" "$ORIG/etc/syslog-ng/rules/rules.xml" && menu | grep -q "^logquiet  : on"'
 check 'phase1 on: XM voice plugins renamed, same bytes, no ".so" name left for the loader' 'xm_hidden && ! ls "$XP" | grep -q "\.so" && menu | grep -q "^xmvoice   : on"'
@@ -280,7 +284,7 @@ checkv 'next boot finishes the pending cleanup and removes the underlying direct
     '[ ! -e "$RD" ] && [ ! -e "$F/lib/firmware/updates" ] && [ ! -f "$F/data_persist/cmu-tune/probation" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt' \
     'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt; ls -la "$F/lib/firmware"'
 rm -f "$F/unmounts" "$F"/data_persist/cmu-tune/logs/rollback-*.txt
-for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
+for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh jci/resources/TranLogo.ivf jci/resources/newLoopLogo.ivf jci/resources/LoopLogo.ivf; do
     check "phase1 off: $p byte-identical" "same $p"
 done
 check 'phase1 off: the radio folder (selector, record) is gone with the item' '[ ! -e "$RD" ] && menu | grep -q "^radio     : off"'
@@ -898,7 +902,7 @@ check 'probation: radio selector asked by the Wi-Fi start before the rollback' '
 check 'probation: bounded root-hub recovery in place before the rollback' '[ "$(m5 "$UM")" = "$(want /jci/usbmgr/svcjciusbmgr.so)" ]'
 check 'probation: menus hidden before the rollback' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ]'
 boot
-for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
+for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so jci/scripts/start_wifi.sh jci/scripts/check-config.sh jci/resources/TranLogo.ivf jci/resources/newLoopLogo.ivf; do
     check "rollback: $p byte-identical" "same $p"
 done
 check 'rollback: XM voice plugins back under their names' 'xm_stock'
@@ -1250,7 +1254,7 @@ rm -rf "$F/proc/mounts" "$F/proc/4242" "$F/proc/4243" "$F/proc/4244" "$F/fakemou
 
 # ---- 8: delete everything CMU TUNE keeps on the CMU (the second half of REMOVE, car/touch.sh)
 B=$F/data_persist/cmu-tune
-all_same() { for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so; do same "$p" || return 1; done; xm_stock; }
+all_same() { for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so jci/resources/TranLogo.ivf jci/resources/newLoopLogo.ivf; do same "$p" || return 1; done; xm_stock; }
 o=$(menu 1 3)
 o=$(menu 8)
 check 'delete all: refused while installed, nothing deleted' 'echo "$o" | grep -q "FAIL: profiler is on; nothing deleted" && [ -f "$B/boot.sh" ] && [ -f "$B/installed-version" ]'

@@ -437,12 +437,14 @@ matrix() {
 if [ -n "${RADIO_HISTORY:-}" ]; then matrix --history "$RADIO_HISTORY"; exit $?; fi
 if [ "${RADIO_MATRIX_ONLY:-0}" = 1 ]; then matrix; exit $?; fi
 
-# Exercise the production launcher and selector together inside the stock root.
+# Run both the launcher and selector under the stock BusyBox shell.
 # After each ignition only the flash files survive, including a v1.6.8 request
 # and valid pinned images. Observe the bytes the SDIO helper would open.
 if [ -z "${TEST_SHELL:-}" ]; then
     fresh; arm
-    cp "$PICK_SCRIPT" "$PICK"
+    # Keep fresh's wrapper: the raw selector's #!/bin/sh would run the host shell.
+    check 'legacy tim: selector uses the stock shell wrapper' \
+        'grep -Fq "exec \"$SH_DIRECT\" \"$PICK_SCRIPT\"" "$PICK"'
     echo 'fw=tim gen=3 seq=0' > "$F/data_persist/cmu-tune/radio/want"
     for ignition in 1 2 3; do
         boot "$ignition"

@@ -407,6 +407,13 @@ check 'camwarn: update applies one byte, retains mode and backup' \
 rm -f "$MARK"
 o=$(menu 3)
 check 'camwarn: reapply without marker restores banner' 'cmp -s "$F$CAM" "$ROOTFS$CAM"'
+: > "$MARK"; o=$(menu 3); rm -f "$MARK"
+# A v1.6.18 REMOVE forgets the backup and record without restoring this target.
+rm -f "$F/data_persist/cmu-tune/backup/jci__nativegui__svcjcinativegui.so.orig" \
+      "$F/data_persist/cmu-tune/applied/jci__nativegui__svcjcinativegui.so.rec"
+check 'camwarn: older REMOVE left the known patch' '[ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]'
+o=$(menu 3)
+check 'camwarn: unmarked install restores unrecorded patch' 'cmp -s "$F$CAM" "$ROOTFS$CAM" && menu | grep -q "^camwarn   : off"'
 o=$(menu 4)
 # the edited library without its record and backup (an older stick's REMOVE deleted them and left the
 # file): the original is rebuilt from the file, so off puts the stock library back

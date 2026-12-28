@@ -127,9 +127,10 @@ optional_on() {
         ms=$(item_state "$it")
         # Hiding a safety warning requires an explicit choice on this install stick.
         if [ "$it" = camwarn ] && [ ! -f "$HERE/../CMUTUNE-HIDE-CAMERA-WARNING" ]; then
-            case "$ms" in
-                on|mixed) item_off camwarn || echo 'WARN: camwarn could not restore the camera warning';;
-            esac
+            # Even "off" can be our exact patch after an older REMOVE lost its record.
+            # item_off runs bin_adopt before restoring the verified original.
+            [ "$ms" = foreign ] || item_off camwarn >/dev/null ||
+                echo 'WARN: camwarn could not restore the camera warning'
             continue
         fi
         case "$ms" in

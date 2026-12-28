@@ -52,6 +52,7 @@ TARGETS = [  # item, target, recipe kind, recipe, oracle (host patcher) output n
     # one instruction of a stock library (car/lib.sh bin_edit; patches/uiasystem_no_radio.py)
     ('noradio', '/jci/mmui/uia/libjciuiasystem.so', 'bin', 'noradio.bin', 'libjciuiasystem.so'),
     ('cpidle', '/jci/carplay/blmjcicarplay.so', 'bin', 'cpidle.bin', 'blmjcicarplay.so'),
+    ('camwarn', '/jci/nativegui/svcjcinativegui.so', 'bin', 'camwarn.bin', 'svcjcinativegui.so'),
     # bounded root-hub recovery in the USB manager (patches/usbmgr_bounded_recovery.py)
     ('usbquiet', '/jci/usbmgr/svcjciusbmgr.so', 'bin', 'usbquiet.bin', 'svcjciusbmgr.so'),
     # rules at the end of the stock log pattern database (patches/syslog_rules.py)
@@ -95,6 +96,7 @@ def main():
            'stage_1.sh': os.path.join(a.rootfs, 'jci/scripts/stage_1.sh'),
            'libjciuiasystem.so': os.path.join(a.rootfs, 'jci/mmui/uia/libjciuiasystem.so'),
            'blmjcicarplay.so': os.path.join(a.rootfs, 'jci/carplay/blmjcicarplay.so'),
+           'svcjcinativegui.so': os.path.join(a.rootfs, 'jci/nativegui/svcjcinativegui.so'),
            'svcjciusbmgr.so': os.path.join(a.rootfs, 'jci/usbmgr/svcjciusbmgr.so'),
            'rules.xml': os.path.join(a.rootfs, 'etc/syslog-ng/rules/rules.xml'),
            'Log.js': os.path.join(a.rootfs, 'jci/gui/framework/js/Log.js'),
@@ -116,6 +118,8 @@ def main():
     shutil.copyfile(os.path.join(REPO, 'car/stage_1.sh'), os.path.join(oracle, 'stage_1.sh'))
     run(py + [os.path.join(REPO, 'patches/uiasystem_no_radio.py'), src['libjciuiasystem.so'], os.path.join(oracle, 'libjciuiasystem.so')])
     run(py + [os.path.join(REPO, 'patches/carplay_idle_wait.py'), src['blmjcicarplay.so'], os.path.join(oracle, 'blmjcicarplay.so')])
+    run(py + [os.path.join(REPO, 'tests/camwarn_test.py'), src['svcjcinativegui.so']])
+    run(py + [os.path.join(REPO, 'patches/camwarn.py'), src['svcjcinativegui.so'], os.path.join(oracle, 'svcjcinativegui.so')])
     run(py + [os.path.join(REPO, 'patches/usbmgr_bounded_recovery.py'), src['svcjciusbmgr.so'], os.path.join(oracle, 'svcjciusbmgr.so')])
     run(py + [os.path.join(REPO, 'patches/syslog_rules.py'), src['rules.xml'], os.path.join(oracle, 'rules.xml')])
     for name in ('Log.js', 'logDefaults.js'):

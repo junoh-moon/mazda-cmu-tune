@@ -52,6 +52,9 @@ mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two
 cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
 mkdir -p "$F/jci/usbmgr"   # the USB manager library (item usbquiet: bounded root-hub recovery)
 cp -p "$ROOTFS/jci/usbmgr/svcjciusbmgr.so" "$F/jci/usbmgr/"
+CAM=/jci/nativegui/svcjcinativegui.so
+mkdir -p "$F/jci/nativegui"; cp -p "$ROOTFS$CAM" "$F$CAM"
+MARK=$F/usb/CMUTUNE-HIDE-CAMERA-WARNING
 mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
 cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
@@ -112,6 +115,7 @@ check 'phase1 on: no-radio edit in the MMUI library (pinned result, one byte dif
 CPL=$F/jci/carplay/blmjcicarplay.so
 check 'phase1 on: CarPlay idle-wait edit (pinned result, three bytes in two places differ, mode kept, original kept)' '[ "$(m5 "$CPL")" = "$(want /jci/carplay/blmjcicarplay.so)" ] && [ "$(cmp -l "$ORIG/jci/carplay/blmjcicarplay.so" "$CPL" | wc -l)" = 3 ] && [ "$(stat -c %a "$CPL")" = "$(stat -c %a "$ORIG/jci/carplay/blmjcicarplay.so")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" "$ORIG/jci/carplay/blmjcicarplay.so" && menu | grep -q "^cpidle    : on"'
 UM=$F/jci/usbmgr/svcjciusbmgr.so; UMO=$ORIG/jci/usbmgr/svcjciusbmgr.so
+check 'camwarn: stock without owner opt-in' 'cmp -s "$F$CAM" "$ROOTFS$CAM" && menu | grep -q "^camwarn   : off"'
 check 'phase1 on: bounded root-hub recovery in the USB manager (pinned result, 280 bytes differ, mode kept, original kept)' '[ "$(m5 "$UM")" = "$(want /jci/usbmgr/svcjciusbmgr.so)" ] && [ "$(cmp -l "$UMO" "$UM" | wc -l)" = 280 ] && [ "$(stat -c %a "$UM")" = "$(stat -c %a "$UMO")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" "$UMO" && menu | grep -q "^usbquiet  : on"'
 for p in $GUI_FILES; do
     check "UI INSTALL edits $p and keeps its original" \
@@ -388,6 +392,18 @@ o=$(menu 3)
 check 'usbquiet update: turned on by the next install' '[ "$(m5 "$UM")" = "$(want /jci/usbmgr/svcjciusbmgr.so)" ] && menu | grep -q "^usbquiet  : on" && ! echo "$o" | grep -q "WARN: usbquiet"'
 o=$(menu 4)
 check 'usbquiet update: off with phase 1' 'cmp -s "$UM" "$UMO" && menu | grep -q "^usbquiet  : off"'
+: > "$MARK"
+printf x >> "$F$CAM"; cp "$F$CAM" "$F/badcam"
+o=$(menu 3)
+check 'camwarn: refuses foreign bytes without blocking phase 1' 'echo "$o" | grep -q "WARN: camwarn" && cmp -s "$F$CAM" "$F/badcam" && menu | grep -q "^phase1    : on"'
+cp -p "$ROOTFS$CAM" "$F$CAM"
+o=$(menu 3)
+check 'camwarn: update applies one byte, retains mode and backup' \
+    '[ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ] && [ "$(cmp -l "$F$CAM" "$ROOTFS$CAM" | wc -l)" = 1 ] && [ "$(stat -c %a "$F$CAM")" = "$(stat -c %a "$ROOTFS$CAM")" ] && cmp -s "$ROOTFS$CAM" "$F/data_persist/cmu-tune/backup/jci__nativegui__svcjcinativegui.so.orig" && menu | grep -q "^camwarn   : on"'
+rm -f "$MARK"
+o=$(menu 3)
+check 'camwarn: reapply without marker restores banner' 'cmp -s "$F$CAM" "$ROOTFS$CAM"'
+o=$(menu 4)
 # the edited library without its record and backup (an older stick's REMOVE deleted them and left the
 # file): the original is rebuilt from the file, so off puts the stock library back
 o=$(menu 3); rm -f "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$F/data_persist/cmu-tune/applied/jci__mmui__uia__libjciuiasystem.so.rec"
@@ -863,7 +879,10 @@ RL=$F/var/log/running_log; mkdir -p "$RL"
 # ---- probation and automatic rollback (boot.sh) ----
 o=$(menu 3)
 check 'phase1 needs profiler: refused while profiler off' 'echo "$o" | grep -q "turn the profiler on first"'
+: > "$MARK"
 o=$(menu 1 3)
+rm -f "$MARK"
+check 'camwarn: active on probation' '[ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]'
 check 'probation: armed at 0' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 0 ]'
 check 'probation: runtime copied' '[ -x "$F/data_persist/cmu-tune/boot.sh" ] && [ -f "$F/data_persist/cmu-tune/manifest.txt" ]'
 boot() { CMUTUNE_POLL_END=0 CMUTUNE_CONFIRM_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/boot.sh" >/dev/null 2>&1; }
@@ -883,6 +902,7 @@ for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Webso
     check "rollback: $p byte-identical" "same $p"
 done
 check 'rollback: XM voice plugins back under their names' 'xm_stock'
+check 'rollback: camera warning restored' 'cmp -s "$F$CAM" "$ROOTFS$CAM"'
 check 'rollback: the radio record and folder gone (every later boot stock), the search folder too' '[ ! -e "$RD" ] && [ ! -e "$F/lib/firmware/updates" ]'
 check 'rollback: label stock, probation cleared' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ] && [ ! -f "$F/data_persist/cmu-tune/probation" ]'
 check 'rollback: record written' '[ -n "$(ls "$F"/data_persist/cmu-tune/logs/rollback-*.txt 2>/dev/null)" ]'

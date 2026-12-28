@@ -111,6 +111,7 @@ done
 # the oracle's result; bin_adopt (an edited file without its record) rebuilds the stock file from it by
 # reversing every row; a wrong input is refused with its reason and writes nothing
 for b in noradio.bin:jci/mmui/uia/libjciuiasystem.so:libjciuiasystem.so cpidle.bin:jci/carplay/blmjcicarplay.so:blmjcicarplay.so \
+         camwarn.bin:jci/nativegui/svcjcinativegui.so:svcjcinativegui.so \
          usbquiet.bin:jci/usbmgr/svcjciusbmgr.so:svcjciusbmgr.so; do
     r=${b%%:*}; t=${b#*:}; o=${t#*:}; t=${t%:*}
     rm -rf "$T/bin"; mkdir -p "$T/bin"

@@ -24,6 +24,7 @@ status() {
     echo "xmvoice   : $(item_state xmvoice)"
     echo "noradio   : $(item_state noradio)"
     echo "cpidle    : $(item_state cpidle)"
+    echo "camwarn   : $(item_state camwarn)"
     echo "logquiet  : $(item_state logquiet)"
     echo "usbquiet  : $(item_state usbquiet)"
     echo "uiprobe   : $(item_state uiprobe)"
@@ -111,10 +112,17 @@ profiler_off() {
 # lib.sh radio_on, car/radio-pick).
 # A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
-OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio'
+OPTIONAL='menus cache meters xmvoice noradio cpidle camwarn logquiet usbquiet uiprobe aafade radio'
 optional_on() {
     for it in $OPTIONAL; do
         ms=$(item_state "$it")
+        # Hiding a safety warning requires an explicit choice on this install stick.
+        if [ "$it" = camwarn ] && [ ! -f "$HERE/../CMUTUNE-HIDE-CAMERA-WARNING" ]; then
+            case "$ms" in
+                on|mixed) item_off camwarn || echo 'WARN: camwarn could not restore the camera warning';;
+            esac
+            continue
+        fi
         case "$ms" in
             # on: updates; mixed: finishes a change a power cut interrupted (xmvoice has two files)
             on|off|mixed) if item_precheck "$it" on && item_on "$it"; then continue; fi

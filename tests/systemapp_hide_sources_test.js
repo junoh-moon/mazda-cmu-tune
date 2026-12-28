@@ -46,6 +46,43 @@ ok(pat.app._masterEntertainmentDataList.items.length === stock.app._masterEntert
   'master list unchanged (USB/CarPlay/AA index arithmetic intact)');
 ok(pat.app._USB1EntIndex === stock.app._USB1EntIndex && pat.app._USB2EntIndex === stock.app._USB2EntIndex,
   'USB indexes unchanged');
+
+// NA 74.00.324A: StatusMenuVisible can change the initially hidden HD Traffic entry.
+// Run the stock list builders and the real Meters hook on both sides of the comparison.
+function applications(file, config) {
+  const src = fs.readFileSync(file, 'latin1');
+  const ctx = {log: {info() {}}, utility: {loadScript() {}}, window: {},
+    framework: {getSharedData: () => config, getAppInstance: () => app}};
+  vm.createContext(ctx);
+  vm.runInContext('function systemApp() {}', ctx);
+  for (const method of ['_initApplicationsDataList', '_updateApplicationStructure', '_buildApplicationsDataList'])
+    vm.runInContext(extract(src, method), ctx);
+  const app = vm.runInContext('new systemApp()', ctx);
+  app._initApplicationsDataList();
+  app._contextTable = {Applications: {controlProperties: {List2Ctrl: {}}}};
+  vm.runInContext(fs.readFileSync(__dirname + '/../meters/gui/_cmumeters/js/cmumetersHook.js', 'utf8'), ctx);
+  app._masterApplicationDataList.items.forEach(it => { it.appData.isVisible = true; });
+  const master = JSON.stringify(app._masterApplicationDataList);
+  function list(ctxtId) {
+    app._currentContext = {ctxtId};
+    const result = app._buildApplicationsDataList();
+    ok(result.itemCount === result.items.length, config + ' ' + ctxtId + ' count matches');
+    return result.items.map(it => it.appData);
+  }
+  const apps = list('Applications'), status = list('VehicleStatusMonitor');
+  ok(master === JSON.stringify(app._masterApplicationDataList), config + ' application master stays intact');
+  return {apps, status, master, index: app._indexOfVSMApp};
+}
+for (const config of ['Old', 'New']) {
+  const before = applications(process.argv[2], config), after = applications(process.argv[3], config);
+  const names = before.apps.map(it => it.appName);
+  ok(['hdtrafficimage', 'androidauto', 'carplay', '_cmumeters'].every(n => names.includes(n)),
+    config + ' exercises traffic, projection and Meters');
+  ok(JSON.stringify(after.apps) === JSON.stringify(before.apps.filter(it => it.appName !== 'hdtrafficimage')),
+    config + ' hides only HD Traffic, preserving order and selection events');
+  ok(before.master === after.master && before.index === after.index &&
+     JSON.stringify(before.status) === JSON.stringify(after.status), config + ' preserves vehicle status and indexes');
+}
 // Disclaimer: run the real _displayedDisclaimer / _disclaimerTimedout with a fake timer.
 function disclaimer(path) {
   const src = fs.readFileSync(path, 'latin1');
@@ -127,6 +164,7 @@ const want = [
     add: ['            // cmu-tune: the "IntroAnimation" logo screen instead of the warning dialog (NoCtrlTmplt does not read controlProperties)']
       .concat(sl.slice(sl.indexOf('        "IntroAnimation" : {') + 1, sl.indexOf('        "IntroAnimation" : {') + 8)) },
   { del: [], add: ['    utility.loadScript("apps/_cmumeters/js/cmumetersHook.js");  // cmu-tune meters'] },
+  { del: [], add: ['        if (this._masterApplicationDataList.items[i].appData.appName === "hdtrafficimage") continue;  // cmu-tune'] },
   { del: [], add: ['    var cmutuneHidden = { ' + HIDDEN.map((n) => n + ': true').join(', ') + ' };  // cmu-tune'] },
   { del: ['        if (this._masterEntertainmentDataList.items[i].appData.isVisible)'],
     add: ['        if (this._masterEntertainmentDataList.items[i].appData.isVisible',

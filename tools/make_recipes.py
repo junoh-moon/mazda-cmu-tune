@@ -54,6 +54,7 @@ def systemapp_recipe():
             + row('line', '=' + sa.FUNC, '^};', sa.LOOP.rstrip('\n'), (sa.DECL + sa.LOOP).rstrip('\n'))
             + row('line', '=' + sa.FUNC, '^};', sa.COND.rstrip('\n'), sa.NEW_COND.rstrip('\n'))
             + row('line', '=' + sa.APPS_FUNC, '^};', sa.APPS_LINE.rstrip('\n'), (sa.APPS_LINE + sa.APPS_HOOK).rstrip('\n'))
+            + row('line', '=' + sa.APPS_BUILD, '^};', sa.APPS_VISIBLE, sa.SKIP_TRAFFIC + '\n' + sa.APPS_VISIBLE)
             + '# disclaimer shows the logo: these edits leave each IntroAnimation line as it is, proving the lines copied below\n'
             + ''.join(row('line', '=' + intro_start, '=' + intro_end, ln, ln) for ln in intro)
             + row('line', '=' + sa.DISC_START.rstrip('\n'), '=' + sa.DISC_END.rstrip('\n'), sa.DISC_TMPL.rstrip('\n'),

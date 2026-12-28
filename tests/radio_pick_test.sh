@@ -446,14 +446,19 @@ if [ -z "${TEST_SHELL:-}" ]; then
     echo 'fw=tim gen=3 seq=0' > "$F/data_persist/cmu-tune/radio/want"
     for ignition in 1 2 3; do
         boot "$ignition"
-        CMUTUNE_ROOT=$F "$T/carsh" "$W" > "$T/out" 2>&1; echo $? > "$T/rc"
+        # Plain qemu-user with the stock BusyBox shell (SH_RUN = SH_DIRECT), like every other
+        # wifi call here. Under PRoot + qemu-arm, fsync/ls intermittently fail with EFAULT
+        # ("Bad address") on this host (observed 2026-12-28: fsync rc=2, then /bin/ls: Bad
+        # address), which made this three-boot loop fail in the unified run even though the
+        # car-side fallback was correct.
+        wifi
         # The proof is written by a background child on exit; on a real car the next ignition is later.
         proof_boot=$(rec boot)
         for _ in $(seq 1 50); do
             [ "$(cat "${ST%/*}/start-ready" 2>/dev/null)" = "boot=$proof_boot" ] && break
             sleep 0.1
         done
-        check "PRoot stock BusyBox: legacy tim boot $ignition uses stock at SDIO" \
+        check "stock BusyBox: legacy tim boot $ignition uses stock at SDIO" \
             'ready && [ "$(cat "$F/sdio-image")" = image-stock ] && [ "$(rec fw)" = stock ] && said | grep -q "fw=stock"' \
             'trace; said; cat "$T/out"'
         echo "boot=$(rec boot)" > "$F/data_persist/cmu-tune/radio/confirm"

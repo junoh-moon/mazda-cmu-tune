@@ -194,7 +194,7 @@ check_firmware() {
 err() { echo "FAIL: $*"; return 1; }
 
 # manifest line: <item> <target path> <recipe kind: sm | text> <recipe file in recipes/>
-# (two more kinds change no file content: "link" and "hide", see link_state and hide_state;
+# (three more kinds change no file content: "link", "hide" and "setting", see their _state functions;
 # kind "bin" replaces a few bytes of a stock binary in one or more places, see bin_edit;
 # kind "trim" cuts a pinned prefix of a stock file, kind "copy" copies another stock file, see
 # trim_edit and copy_edit)
@@ -305,8 +305,93 @@ hide_state() {
         [ "$(md5 "$hs_n")" = "$hs_sum" ]; then echo on
     else echo foreign; fi
 }
+# One value of the stock settings service (manifest kind "setting"; the target column is the key,
+# the recipe column "<stock value>:<our value>"): item btfast. No file of the car is edited and
+# there is no backup file: the stock value is in the manifest row and in our record, which is
+# written before the value changes ("<stock value>", then "<our value> <item>").
+# The value is read and changed only by the packaged tool (car/btfast-set.c), which asks the running
+# service; it runs from $BASE, where item_on puts it, only while it has its pinned md5.
+# No record = off, and the service is not asked. With a record: off = the stock value, on = ours,
+# foreign = another value (never touched), mixed = no answer: ours, but not known to be restored.
+SETTING_TOOL=$BASE/btfast-set
+SETTING_LIB=/jci/lib/libjcisettings.so   # the client library the tool calls: stock-md5.txt pins it
+SETTING_USER=/jci/bca/svcjcibca.so       # the reader the value was examined for; pinned too, for on
+setting_pinned() {   # folder holding the tool and its md5
+    sp_pin=$(cat "$1/btfast-set.md5" 2>/dev/null)
+    [ "${#sp_pin}" = 32 ] && [ ! -L "$1/btfast-set" ] && [ "$(md5 "$1/btfast-set")" = "$sp_pin" ]
+}
+setting_store() {   # the stick's tool into $BASE; what is there already may be another version
+    [ "$HERE" != "$BASE" ] && setting_pinned "$HERE" || return 1
+    ! { setting_pinned "$BASE" && cmp -s "$HERE/btfast-set.md5" "$SETTING_TOOL.md5"; } || return 0
+    { mkdir -p "$BASE" && cp "$HERE/btfast-set" "$SETTING_TOOL.new" && chmod 0755 "$SETTING_TOOL.new" &&
+      cp "$HERE/btfast-set.md5" "$SETTING_TOOL.md5.new" && sync && mv -f "$SETTING_TOOL.new" "$SETTING_TOOL" &&
+      mv -f "$SETTING_TOOL.md5.new" "$SETTING_TOOL.md5" && sync; } 2>/dev/null && setting_pinned "$BASE"
+}
+setting_drop() { rm -f "$SETTING_TOOL" "$SETTING_TOOL.new" "$SETTING_TOOL.md5" "$SETTING_TOOL.md5.new"; }
+setting_ask() {   # get | on | off: stock, ours or other:N; nothing when there is no answer or it failed
+    setting_pinned "$BASE" || setting_store || return 0
+    LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "$SETTING_TOOL" "$1" 2>/dev/null | sed -n 's/^btfast=//p'
+}
+# Until the service answers, at most about $1 s (at boot it starts after stage_1.sh, so after boot.sh)
+setting_wait() {
+    read -r sw_t _ < /proc/uptime; sw_end=$((${sw_t%%.*} + $1))
+    while [ -z "$(setting_ask get)" ]; do
+        read -r sw_t _ < /proc/uptime
+        [ "${sw_t%%.*}" -lt "$sw_end" ] || return 1
+        sleep 1
+    done
+}
+setting_state() {   # key
+    [ -f "$(rec_name "$1")" ] || { echo off; return 0; }
+    case "$(setting_ask get)" in stock) echo off;; ours) echo on;; other:*) echo foreign;; *) echo mixed;; esac
+}
+setting_stock() {   # path: the car's file is the stock one the package names
+    ss_h=$(stock_hash "$1")
+    [ -n "$ss_h" ] && [ "$(md5 "$ROOT$1")" = "$ss_h" ] || err "$1 is not the pinned stock file; nothing done"
+}
+setting_precheck_on() {   # key
+    check_firmware || { err 'firmware is not NA 74.00.324A; nothing done'; return 1; }
+    setting_stock "$SETTING_LIB" && setting_stock "$SETTING_USER" || return 1
+    setting_store || { err 'the btfast tool is missing or damaged; nothing done'; return 1; }
+    setting_wait 5
+    sc_v=$(setting_ask get)
+    case "$sc_v" in
+        stock|ours) return 0;;
+        other:*) err "$1 is ${sc_v#other:}, not the stock value; nothing done";;
+        *) err 'the settings service does not answer; nothing done';;
+    esac
+    [ -f "$(rec_name "$1")" ] || setting_drop
+    return 1
+}
+setting_on() {   # item key stock:ours (after item_precheck)
+    lock_mounts
+    so_had=no; [ ! -f "$(rec_name "$2")" ] || [ "$sc_v" != ours ] || so_had=yes
+    write_rec "$2" "${3%%:*}" "${3#*:} $1" || { err "cannot record $2; nothing done"; return 1; }
+    if [ "$(setting_ask on)" = ours ]; then
+        sync
+        if [ "$so_had" = yes ]; then say "$1: already on"; else say "on : $2"; fi
+        return 0
+    fi
+    # not confirmed: back to the stock value; without an answer the record stays (state mixed)
+    if setting_off "$2" > /dev/null; then err "$1: not turned on; the stock value is in place"
+    else err "$1: not turned on and the stock value is not confirmed (state $(item_state "$1"))"; fi
+    return 1
+}
+setting_off() {   # key
+    lock_mounts
+    [ -f "$(rec_name "$1")" ] || { setting_drop; say "$1: already off"; return 0; }
+    setting_stock "$SETTING_LIB" || return 1
+    so_v=$(setting_ask off)
+    case "$so_v" in
+        stock) sync; rm -f "$(rec_name "$1")" && setting_drop && sync && say "off: $1"; return;;
+        other:*) err "$1 is ${so_v#other:}: changed by another tool; left as it is";;
+        *) err 'the settings service does not answer; the stock value is not confirmed';;
+    esac
+    return 1
+}
 target_state() {   # path kind recipe
     case "$2" in
+        setting) setting_state "$1";;
         link) link_state "$1" "$3";;
         hide) hide_state "$1" "$3";;
         *) file_state "$1";;
@@ -347,7 +432,8 @@ item_state() {
     on=0; off=0; other=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
     while read -r _ path kind recipe; do
-        case "$(target_state "$path" "$kind" "$recipe")" in on) on=$((on+1));; off) off=$((off+1));; *) other=$((other+1));; esac
+        case "$(target_state "$path" "$kind" "$recipe")" in on) on=$((on+1));; off) off=$((off+1));;
+            mixed) on=$((on+1)); off=$((off+1));; *) other=$((other+1));; esac
     done < "$ROOT/tmp/cmutune.m.$$"
     rm -f "$ROOT/tmp/cmutune.m.$$"
     if [ "$other" -gt 0 ]; then echo foreign
@@ -620,6 +706,10 @@ item_precheck() {
     pc_rc=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.p.$$"
     while read -r _ path kind recipe; do
+        if [ "$kind" = setting ]; then
+            [ "$2" = off ] || setting_precheck_on "$path" || { pc_rc=1; break; }
+            continue
+        fi
         [ "$kind" != hide ] || continue   # foreign is refused above; either way it is one rename
         if [ "$kind" = link ]; then   # foreign is refused above; on needs what it points to
             if [ "$2" = on ] && [ ! -d "$ROOT$recipe" ]; then err "missing $recipe; nothing done"; pc_rc=1; break; fi
@@ -855,6 +945,8 @@ radio_clean() {
 # file holding our content is put back from its backup. Callers read item_state after.
 item_on() {
     item_precheck "$1" on || return 1
+    set -- "$1" $(manifest_lines "$1" | awk '$3 == "setting" {print $2, $4}')
+    [ "$#" = 1 ] || { setting_on "$@"; return; }   # no file changes: / stays read-only
     root_rw
     mkdir -p "$BASE/backup" "$BASE/applied" || { err 'cannot create backup folder; nothing done'; return 1; }
     on_rc=0; did=0
@@ -946,6 +1038,8 @@ item_off() {
         fi
     fi
     item_precheck "$1" off || return 1
+    set -- "$1" $(manifest_lines "$1" | awk '$3 == "setting" {print $2}')
+    [ "$#" = 1 ] || { setting_off "$2"; return; }
     # no early return when already off: records and backups left by an interrupted run are
     # cleared too, so a later change by another tool is not mistaken for ours
     # the shared lock first, also when nothing is to be restored: an install holding it may be

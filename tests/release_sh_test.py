@@ -683,6 +683,8 @@ def main():
     meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]
     check(r.returncode == 0 and len(meters) == 1,
           f'the unified release schedules the Meters daemon test once ({len(meters)} attempts)')
+    btfast = [line for line in r.stdout.splitlines() if 'sh tests/btfast_stock_test.sh' in line]
+    check(len(btfast) == 1, f'the unified release runs item btfast against the stock settings server once ({len(btfast)})')
     # the upgrade test: the two cases and the short one for the half-set touch while driving; the
     # previous release is found among the published ones, never listed by hand
     e2e = [line.split(' > ')[0].split()[-3:-1] for line in r.stdout.splitlines() if 'python3 tests/e2e_release_test.py' in line]

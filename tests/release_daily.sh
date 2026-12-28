@@ -153,6 +153,7 @@ open(sys.argv[1], "w").write("\n".join(lines) + "\n")' "$payload"
                 --out out/cmutune --arm-cc "${CROSS_COMPILE}gcc"
             python3 -I tests/syslog_rules_test.py "$MX5DR_STOCK_ROOT" "$QEMU_ARM" out/cmutune-oracle/rules.xml
             python3 -I tests/usbquiet_test.py "$MX5DR_STOCK_ROOT" "$QEMU_ARM" "${CROSS_COMPILE}gcc"
+            sh tests/btfast_stock_test.sh "$MX5DR_STOCK_ROOT" "${CROSS_COMPILE}gcc"
             python3 -I tests/wl128x_fw_test.py "$MX5DR_STOCK_ROOT"
             TEST_SHELL=sh sh tests/radio_pick_test.sh "$MX5DR_STOCK_ROOT"
             sh tests/touch_wireless_stock.sh "$SM" "$MX5DR_STOCK_ROOT"

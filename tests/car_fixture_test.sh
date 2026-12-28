@@ -1285,6 +1285,60 @@ o=$(menu 8)
 check 'delete all again: nothing to delete, and the menu creates nothing' 'echo "$o" | grep -q "Nothing to delete" && echo "$o" | grep -q "^phase1    : off" && [ ! -e "$B" ]'
 o=$(menu 1 3)
 check 'after delete all: a new install works from nothing' 'echo "$o" | grep -q "^Phase 1 on" && [ -f "$B/boot.sh" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
+# ---- item btfast (opt-in: the empty file CMUTUNE-BTFAST at the USB root). The tool here is a stand-in with the
+# packaged one's interface, whose "settings service" is the file $F/setting (absent: no answer);
+# tests/btfast_stock_test.sh runs the packaged tool against the stock server.
+check 'btfast: packaged with its pinned md5; off after a normal install, nothing of it on the car' '[ "$(m5 "$PKG/btfast-set")" = "$(cat "$PKG/btfast-set.md5")" ] && menu | grep -q "^btfast    : off" && [ ! -e "$B/btfast-set" ]'
+cat > "$PKG/btfast-set" <<STUB
+#!/bin/sh
+echo "\$1" >> "$F/setting.calls"
+[ -f "$F/setting" ] || exit 1
+v=\$(cat "$F/setting")
+case "\$1:\$v" in
+    on:5000) [ ! -f "$F/setting.fail" ] || exit 1; echo 2000 > "$F/setting";;
+    off:2000) [ ! -f "$F/setting.fail" ] || exit 1; echo 5000 > "$F/setting";;
+    on:2000|off:5000|get:*) ;;
+    *) exit 1;;
+esac
+case "\$(cat "$F/setting")" in 5000) echo btfast=stock;; 2000) echo btfast=ours;; *) echo "btfast=other:\$v";; esac
+STUB
+m5 "$PKG/btfast-set" > "$PKG/btfast-set.md5"
+BT=$F/usb/CMUTUNE-BTFAST; val() { cat "$F/setting" 2>/dev/null; }
+bt() { menu | sed -n 's/^btfast    : //p'; }
+echo 5000 > "$F/setting"; o=$(menu 3)
+check 'btfast: reinstall without the file asks nothing and changes nothing' '[ "$(val)" = 5000 ] && [ ! -e "$F/setting.calls" ] && [ "$(bt)" = off ]'
+: > "$BT"; rm -rf "$F/jci/bca" "$F/jci/lib"; o=$(menu 3)
+check 'btfast: other stock libraries: refused, phase 1 still on' 'echo "$o" | grep -q "not the pinned stock" && echo "$o" | grep -q "WARN: btfast left as it was (off)" && echo "$o" | grep -q "^Phase 1 on" && [ "$(val)" = 5000 ]'
+mkdir -p "$F/jci/bca" "$F/jci/lib"; cp "$ROOTFS/jci/bca/svcjcibca.so" "$F/jci/bca/"; cp "$ROOTFS/jci/lib/libjcisettings.so" "$F/jci/lib/"
+cp "$PKG/btfast-set.md5" "$F.btpin"; echo 0123456789abcdef0123456789abcdef > "$PKG/btfast-set.md5"; o=$(menu 3)
+check 'btfast: a damaged tool is refused' '[ "$(bt)" = off ] && [ "$(val)" = 5000 ] && [ ! -e "$B/btfast-set" ]'
+mv "$F.btpin" "$PKG/btfast-set.md5"
+echo 3000 > "$F/setting"; o=$(menu 3)
+check 'btfast: a foreign value is refused and kept, phase 1 still on' 'echo "$o" | grep -q "is 3000" && [ "$(val)" = 3000 ] && [ "$(bt)" = off ] && echo "$o" | grep -q "^Phase 1 on"'
+echo 5000 > "$F/setting"; : > "$F/setting.fail"; o=$(menu 3); rm -f "$F/setting.fail"
+check 'btfast: a failed write leaves it off without a record' '[ "$(bt)" = off ] && [ "$(val)" = 5000 ] && ! ls "$B/applied" | grep -q incomingConnTimeout'
+o=$(menu 3)
+check 'btfast: the file turns it on' '[ "$(val)" = 2000 ] && echo "$o" | grep -q "^on : com/jci" && [ "$(bt)" = on ]'
+o=$(menu 3)
+check 'btfast: reinstall keeps it on' '[ "$(val)" = 2000 ] && [ "$(bt)" = on ]'
+rm -f "$BT"; o=$(menu 3)
+check 'btfast: reinstall without the file turns it off again' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$B/btfast-set" ]'
+: > "$BT"; o=$(menu 3); mv "$F/setting" "$F/setting.away"
+check 'btfast: no answer from the service reads mixed, never off' '[ "$(bt)" = mixed ]'
+o=$(menu 4)
+check 'btfast: phase 1 off without the service is not reported done, the boots retry' 'echo "$o" | grep -q "optional files not all original (btfast" && [ "$(cat "$PROB")" = 3 ]'
+o=$(menu 8); check 'btfast: delete all refused while it is not restored' 'echo "$o" | grep -q "nothing deleted" && [ -x "$B/btfast-set" ]'
+( CMUTUNE_SETTING_WAIT=1; export CMUTUNE_SETTING_WAIT; boot )
+check 'btfast: the rollback without the service stays incomplete' '[ -f "$PROB" ] && grep -q "optional_left=btfast" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+rm -f "$B"/logs/rollback-*.txt; mv "$F/setting.away" "$F/setting"; boot
+check 'btfast: the next boot restores it' '[ "$(val)" = 5000 ] && [ ! -f "$PROB" ] && grep -q "^result=restored" "$B"/logs/rollback-*.txt && [ ! -e "$B/btfast-set" ]'
+rm -f "$B"/logs/rollback-*.txt; o=$(menu 3); echo 2 > "$PROB"; rm -f "$BT"; boot
+check 'btfast: two unconfirmed boots roll it back too, without the stick' '[ "$(val)" = 5000 ] && [ ! -f "$PROB" ]'
+rm -f "$B"/logs/rollback-*.txt; : > "$BT"; o=$(menu 3); echo 3000 > "$F/setting"; o=$(menu 4)
+check 'btfast: changed by another tool after apply: foreign, left alone, phase 1 off goes on' '[ "$(bt)" = foreign ] && [ "$(val)" = 3000 ] && echo "$o" | grep -q "^Phase 1 off"'
+echo 2000 > "$F/setting"; o=$(menu 4); rm -f "$BT" "$F/setting.calls"
+check 'btfast: phase 1 off restores it' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ]'
+o=$(menu 1 3)
 echo '# another tool through final REMOVE' >> "$CC"; cp -p "$CC" "$F.cc"
 o=$(menu 4 2); o=$(menu 8)
 checkv 'final REMOVE finishes while foreign check-config.sh stays, with its backup and record on USB' '[ ! -e "$B" ] && cmp -s "$CC" "$F.cc" && cmp -s "$F/usb/radio-backup-1/jci__scripts__check-config.sh.orig" "$ORIG/jci/scripts/check-config.sh" && [ -s "$F/usb/radio-backup-1/jci__scripts__check-config.sh.rec" ]' 'echo "$o"'

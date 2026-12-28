@@ -57,6 +57,8 @@ mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two
 cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
 mkdir -p "$F/jci/usbmgr"   # the USB manager library (item usbquiet: bounded root-hub recovery)
 cp -p "$ROOTFS/jci/usbmgr/svcjciusbmgr.so" "$F/jci/usbmgr/"
+CAM=/jci/nativegui/svcjcinativegui.so
+mkdir -p "$F/jci/nativegui"; cp -p "$ROOTFS$CAM" "$F$CAM"
 mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
 cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
@@ -542,7 +544,7 @@ ct_wrap_stock() {   # the two wrap targets stock and unrecorded, as an old relea
 }
 ct_oldrelease() {   # the car runs 1.2.15: its manifest has no wrap rows, the wraps stock, unrecorded
     echo 1.2.15 > "$CTB/installed-version"
-    grep -vE 'list2wrap|mainmenuwrap' "$PKG/manifest.txt" > "$CTB/manifest.txt.new" &&
+    grep -vE 'list2wrap|mainmenuwrap|camwarn' "$PKG/manifest.txt" > "$CTB/manifest.txt.new" &&
         mv -f "$CTB/manifest.txt.new" "$CTB/manifest.txt"
     ct_wrap_stock
 }
@@ -561,7 +563,10 @@ check 'upgrade on a partly updated car: the first screen offers UPDATE, no FIX' 
     "grep -qE \"$upd\" \"\$DLOG\" && ! grep -q 'did not' \"\$DLOG\""
 check 'upgrade on a partly updated car: phase1 reads mixed' \
     'grep -q "^phase1    : mixed" "$LOG_U"'
+: > "$U/CMUTUNE-HIDE-CAMERA-WARNING"
 touch_run 1
+check 'camwarn: opted-in upgrade hides warning' '[ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]'
+rm -f "$U/CMUTUNE-HIDE-CAMERA-WARNING"
 checkv 'upgrade on a partly updated car: INSTALL updates, the wrap targets patched and recorded, restarted' \
     'ct_on && [ "$(m5 "$F/jci/gui/common/controls/List2/js/List2Ctrl.js")" = "$(want /jci/gui/common/controls/List2/js/List2Ctrl.js)" ] && [ "$(m5 "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js")" = "$(want /jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js)" ] && [ -f "$CTB/applied/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" ] && [ -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" ] && [ "$(cat "$CTB/installed-version")" = "$UV" ] && restarted' \
     'tails "$LOG_U"'
@@ -725,9 +730,12 @@ checkv 'item_on refuses a foreign MainMenu: rc 1, byte-for-byte, no record or ba
 rm -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" \
       "$CTB/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig"
 cp -p "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
+: > "$U/CMUTUNE-HIDE-CAMERA-WARNING"
 ct_healthy
 
 # 6. TOOLS, REMOVE: CMU TUNE and AA DR go; AA TOUCH and DRIVE TOUCH stay
+rm -f "$U/CMUTUNE-HIDE-CAMERA-WARNING"
+check 'camwarn: active before REMOVE' '[ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]'
 rd=$F/data_persist/cmu-tune/radio
 cp "$rd/state" "$rd/initializing"; cp "$rd/state" "$rd/prepared"
 mkdir -p "$rd-before-touch"; cp "$rd/state" "$rd-before-touch/state"
@@ -739,6 +747,7 @@ check 'remove: CMU TUNE off, AA DR removed, AA TOUCH and DRIVE TOUCH stay, resta
 check 'explicit REMOVE clears live, prepared and saved radio history' \
     '[ ! -e "$rd" ] && [ ! -e "$rd-before-touch" ]'
 check 'remove: the two XM voice plugins are back under their names' 'xm_stock'
+check 'camwarn: REMOVE restores camera warning' 'cmp -s "$F$CAM" "$ROOTFS$CAM"'
 for p in $GUI_FILES; do
     check "touch REMOVE restores $p byte-for-byte" 'cmp -s "$F/$p" "$ROOTFS/$p"'
 done
@@ -2647,9 +2656,13 @@ check 'restore, not installed: no dialog, nothing changed, no restart' '[ ! -s "
 check 'restore: trigger renamed first' '[ ! -e "$RT" ] && [ -f "$RT.done" ]'
 touch_run 0 0
 check 'restore: .done only -> the normal first screen' 'grep -qE "CMU TUNE +[a-z0-9]" "$DLOG"'
+: > "$U/CMUTUNE-HIDE-CAMERA-WARNING"
 touch_run 1; reset
+check 'camwarn: fresh touch install with marker' '[ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]'
 check 'restore: installed for the next checks' 'sm_is "$P1_SM" && prof_on && xm_hidden && nr_on'
 : > "$RT"; touch_run
+check 'camwarn: unattended restore wins over marker' 'cmp -s "$F$CAM" "$ROOTFS$CAM"'
+rm -f "$U/CMUTUNE-HIDE-CAMERA-WARNING"
 check 'restore, installed: originals back, no dialog, restarted' 'orig_all && [ ! -s "$DLOG" ] && restarted && grep -q "^restore: CMUTUNE-RESTORE found" "$LOG_U" && pin_ok'
 : > "$RT"; touch_run
 check 'restore again: nothing changed, no restart (idempotent)' 'orig_all && [ ! -s "$DLOG" ] && ! restarted && grep -q "^restore: nothing changed" "$LOG_U"'

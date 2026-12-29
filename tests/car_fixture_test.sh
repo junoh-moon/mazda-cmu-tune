@@ -125,7 +125,7 @@ for p in $GUI_FILES; do
 done
 check 'UI items on in the menu' 'echo "$o" | grep -q "^uiprobe   : on" && echo "$o" | grep -q "^aafade    : on"'
 TR=$F/jci/resources/TranLogo.ivf; NL=$F/jci/resources/newLoopLogo.ivf; LP=$F/jci/resources/LoopLogo.ivf
-check 'phase1 on: Zoom boot videos (1 s intro and plain logo, originals backed up, LoopLogo untouched)' '[ "$(m5 "$TR")" = "$(want /jci/resources/TranLogo.ivf)" ] && [ "$(m5 "$NL")" = "$(want /jci/resources/newLoopLogo.ivf)" ] && [ "$(($(wc -c < "$TR")))" = 193480 ] && cmp -s "$LP" "$ROOTFS/jci/resources/LoopLogo.ivf" && cmp -s "$F/data_persist/cmu-tune/backup/jci__resources__TranLogo.ivf.orig" "$ORIG/jci/resources/TranLogo.ivf" && cmp -s "$F/data_persist/cmu-tune/backup/jci__resources__newLoopLogo.ivf.orig" "$ORIG/jci/resources/newLoopLogo.ivf"'
+check 'phase1 on: Zoom boot videos (1 s intro and plain logo, originals backed up, LoopLogo untouched)' '[ "$(m5 "$TR")" = "$(want /jci/resources/TranLogo.ivf)" ] && [ "$(m5 "$NL")" = "$(want /jci/resources/newLoopLogo.ivf)" ] && [ "$(($(wc -c < "$TR")))" = 193480 ] && cmp -s "$LP" "$ROOTFS/jci/resources/LoopLogo.ivf" && cmp -s "$F/data_persist/cmu-tune-video/jci__resources__TranLogo.ivf.orig" "$ORIG/jci/resources/TranLogo.ivf" && cmp -s "$F/data_persist/cmu-tune-video/jci__resources__newLoopLogo.ivf.orig" "$ORIG/jci/resources/newLoopLogo.ivf"'
 RX=$F/etc/syslog-ng/rules/rules.xml
 check 'phase1 on: CMU TUNE rules in the log pattern database (pinned result, mode kept, original kept)' '[ "$(m5 "$RX")" = "$(want /etc/syslog-ng/rules/rules.xml)" ] && grep -q "cmutune-useless-hub2" "$RX" && [ "$(stat -c %a "$RX")" = "$(stat -c %a "$ORIG/etc/syslog-ng/rules/rules.xml")" ] && cmp -s "$F/data_persist/cmu-tune/backup/etc__syslog-ng__rules__rules.xml.orig" "$ORIG/etc/syslog-ng/rules/rules.xml" && menu | grep -q "^logquiet  : on"'
 check 'phase1 on: XM voice plugins renamed, same bytes, no ".so" name left for the loader' 'xm_hidden && ! ls "$XP" | grep -q "\.so" && menu | grep -q "^xmvoice   : on"'
@@ -1333,6 +1333,44 @@ o=$(menu 8)
 check 'delete all again: nothing to delete, and the menu creates nothing' 'echo "$o" | grep -q "Nothing to delete" && echo "$o" | grep -q "^phase1    : off" && [ ! -e "$B" ]'
 o=$(menu 1 3)
 check 'after delete all: a new install works from nothing' 'echo "$o" | grep -q "^Phase 1 on" && [ -f "$B/boot.sh" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
+# The two boot videos cannot be rebuilt from our result, so their originals are kept outside the
+# folder a release before 1.6.19 deletes. Its real REMOVE (v1.6.18's menu and library), run on a car this
+# release installed, leaves the videos and those originals; this USB then puts them back.
+KV=$F/data_persist/cmu-tune-video; OLD=$F/usb/old
+cp -r "$PKG" "$OLD"
+for n in menu lib.sh; do git -C "$REPO" show "v1.6.18:car/$n" > "$OLD/$n" || bad "setup: v1.6.18 car/$n"; done
+for n in manifest.txt stock-md5.txt; do grep -v -e '[.]ivf' -e '^btfast' "$PKG/$n" > "$OLD/$n"; done
+old_remove() { printf '%s\n' 4 2 8 0 | "$SHELL_BIN" "$OLD/menu" 2>&1; }
+videos_ours() { [ "$(m5 "$TR")" = "$(want /jci/resources/TranLogo.ivf)" ] && [ "$(m5 "$NL")" = "$(want /jci/resources/newLoopLogo.ivf)" ]; }
+vid_seen='echo "$o" | grep -v "^[a-z0-9]* *: "; ls -l "$KV" "$B"'
+o=$(old_remove)
+checkv 'v1.6.18 REMOVE: its folder gone, our videos still there, both originals kept' \
+    'echo "$o" | grep -q "Deleted everything" && [ ! -e "$B" ] && videos_ours && cmp -s "$KV/jci__resources__TranLogo.ivf.orig" "$ORIG/jci/resources/TranLogo.ivf" && cmp -s "$KV/jci__resources__newLoopLogo.ivf.orig" "$ORIG/jci/resources/newLoopLogo.ivf"' "$vid_seen"
+check 'after v1.6.18 REMOVE: the status says ours is still there (mixed)' 'menu | grep -q "^uiprobe   : mixed"'
+o=$(menu 4)
+checkv 'after v1.6.18 REMOVE: phase 1 off from this USB brings both videos back, nothing kept' 'echo "$o" | grep -q "^Phase 1 off" && all_same && [ ! -e "$KV" ]' "$vid_seen"
+o=$(menu 1 3; old_remove); rm -f "$KV"/*.rec; o=$(menu 4)
+checkv 'after v1.6.18 REMOVE, records lost too: recognised by the pinned results, both videos back' 'all_same && [ ! -e "$KV" ]' "$vid_seen"
+o=$(menu 1 3; old_remove; menu 1 3)
+checkv 'after v1.6.18 REMOVE: INSTALL from this USB takes the videos over' 'videos_ours && menu | grep -q "^uiprobe   : on"' "$vid_seen"
+o=$(old_remove); echo 'another tool' >> "$TR"; cp -p "$TR" "$F.logo"; rm -f "$KV"/*.rec; o=$(menu 4)
+checkv 'after v1.6.18 REMOVE, a logo of another tool: untouched, its original kept, the other video back' \
+    'cmp -s "$TR" "$F.logo" && same jci/resources/newLoopLogo.ivf && cmp -s "$KV/jci__resources__TranLogo.ivf.orig" "$ORIG/jci/resources/TranLogo.ivf"' "$vid_seen"
+cp -p "$ORIG/jci/resources/TranLogo.ivf" "$TR"
+o=$(menu 1 3; menu 4 2 8)
+checkv 'REMOVE from this USB: both folders gone, every file original' 'echo "$o" | grep -q "Deleted everything" && all_same && [ ! -e "$B" ] && [ ! -e "$KV" ]' "$vid_seen"
+# a boot logo that was never stock and that nothing of ours ever changed does not hold REMOVE back;
+# one changed after our install does: its original is still kept
+for p in jci/resources/TranLogo.ivf jci/resources/newLoopLogo.ivf; do
+    echo 'custom' >> "$F/$p"; cp -p "$F/$p" "$F.logo"
+    o=$(menu 1 3); o=$(menu 4 2 8)
+    checkv "custom ${p##*/} from before the install: REMOVE finishes, that logo untouched" 'echo "$o" | grep -q "Deleted everything" && [ ! -e "$B" ] && [ ! -e "$KV" ] && cmp -s "$F/$p" "$F.logo"' "$vid_seen"
+    cp -p "$ORIG/$p" "$F/$p"
+    o=$(menu 1 3); echo 'later' >> "$F/$p"; o=$(menu 4 2 8)
+    checkv "${p##*/} changed after the install: files and its original stay" 'echo "$o" | grep -q "FAIL: uiprobe is foreign; nothing deleted" && [ -d "$B" ] && [ -f "$KV/$(echo "$p" | sed "s@/@__@g").orig" ]' "$vid_seen"
+    cp -p "$ORIG/$p" "$F/$p"; o=$(menu 4 2 8)
+done
+rm -rf "$OLD" "$F.logo"; o=$(menu 1 3)
 # ---- item btfast (opt-in: the empty file CMUTUNE-BTFAST at the USB root). The tool here is a stand-in with the
 # packaged one's interface, whose "settings service" is the file $F/setting (absent: no answer);
 # tests/btfast_stock_test.sh runs the packaged tool against the stock server.

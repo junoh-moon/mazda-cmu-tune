@@ -2788,6 +2788,17 @@ checkv 'restore, settings service silent: every optional item read from one stat
 mv "$F/setting.away" "$F/setting"; : > "$RT"; touch_run
 check 'restore again: btfast back to 5000 counts as a change, restarted' 'orig_all && [ "$(cat "$F/setting")" = 5000 ] && restarted'
 rm -f "$U/CMUTUNE-BTFAST"; mv "$F/bt.tool" "$U/cmutune/btfast-set"; mv "$F/bt.md5" "$U/cmutune/btfast-set.md5"
+# v1.6.18's REMOVE does not know the two boot videos: it leaves them and deletes its folder.
+# CMUTUNE-RESTORE from this USB still puts them back, as its only change.
+OLD=$U/old; cp -r "$U/cmutune" "$OLD"
+for n in menu lib.sh; do git -C "$REPO" show "v1.6.18:car/$n" > "$OLD/$n" || bad "setup: v1.6.18 car/$n"; done
+for n in manifest.txt stock-md5.txt; do grep -v -e '[.]ivf' -e '^btfast' "$U/cmutune/$n" > "$OLD/$n"; done
+vids_stock() { for n in TranLogo newLoopLogo; do cmp -s "$F/jci/resources/$n.ivf" "$ROOTFS/jci/resources/$n.ivf" || return 1; done; }
+touch_run 1; reset; o=$(sh "$OLD/menu" 4 2 8 2>&1)
+checkv 'v1.6.18 REMOVE after this install: its folder gone, both boot videos still ours' 'orig_all && [ ! -e "$F/data_persist/cmu-tune" ] && [ "$(m5 "$F/jci/resources/TranLogo.ivf")" = "$(want /jci/resources/TranLogo.ivf)" ] && [ "$(m5 "$F/jci/resources/newLoopLogo.ivf")" = "$(want /jci/resources/newLoopLogo.ivf)" ]' 'echo "$o" | tail -n 5'
+repin; : > "$RT"; touch_run
+checkv 'restore after v1.6.18 REMOVE: both boot videos original, no dialog, restarted' 'vids_stock && orig_all && [ ! -s "$DLOG" ] && restarted && [ ! -e "$F/data_persist/cmu-tune-video" ]' 'tails "$LOG_U"'
+rm -rf "$OLD"
 rm -f "$RT" "$RT.done"; reset; repin
 
 # 15. USB entry: the .up name expression starts touch.sh only when exactly one CMUTUNE.ID exists

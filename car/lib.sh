@@ -204,8 +204,17 @@ err() { echo "FAIL: $*"; return 1; }
 #   then one or more "<md5 we wrote> <md5 of the recipe that made it>" lines; the last is current
 #   (a new line is added before an update swaps the file, so a crash in between is still ours).
 manifest_lines() { grep -v '^#' "$HERE/manifest.txt" | awk -v i="$1" '$1==i'; }
-backup_name() { echo "$BASE/backup/$(echo "$1" | sed 's#^/##; s#/#__#g').orig"; }
-rec_name() { echo "$BASE/applied/$(echo "$1" | sed 's#^/##; s#/#__#g').rec"; }
+# The boot videos (kinds trim and copy) lose bytes that nothing on the car can give back, and REMOVE of
+# a release before 1.6.19, which does not know them, deletes $BASE: their backup and record live in $VIDEO.
+VIDEO=$ROOT/data_persist/cmu-tune-video
+backup_name() {
+    case "$1" in /jci/resources/*.ivf) bn_d=$VIDEO;; *) bn_d=$BASE/backup;; esac
+    echo "$bn_d/$(echo "$1" | sed 's#^/##; s#/#__#g').orig"
+}
+rec_name() {
+    case "$1" in /jci/resources/*.ivf) bn_d=$VIDEO;; *) bn_d=$BASE/applied;; esac
+    echo "$bn_d/$(echo "$1" | sed 's#^/##; s#/#__#g').rec"
+}
 
 # Our record for $1: sets r_orig, r_new (the md5 the file has now if it is ours, else the latest)
 # and r_recipe; returns 1 when the file is not ours. Installs by 0.1.x-0.3.0 (whole-file payloads,
@@ -231,6 +240,12 @@ read_rec() {
         if [ -n "$r_orig" ]; then r_new=$rr_cur; r_recipe=legacy; return 0; fi
     fi
     rr_b=$(backup_name "$1"); rr_bm=$(md5 "$rr_b")
+    if [ "${rr_b%/*}" = "$VIDEO" ] && [ -n "$rr_bm" ]; then   # record lost: both md5s pinned in the recipe prove it
+        rr_f=$HERE/recipes/$(awk -v t="$1" '$2 == t {print $4; exit}' "$HERE/manifest.txt" 2>/dev/null)
+        if [ "$(awk '$1 == "md5" {print $2, $3}' "$rr_f" 2>/dev/null)" = "$rr_bm $rr_cur" ]; then
+            r_orig=$rr_bm; r_new=$rr_cur; r_recipe=$(md5 "$rr_f"); return 0
+        fi
+    fi
     rr_when=$(awk -v t="$1" '$2==t {print ($1=="profiler" ? "profiler" : "phase1"); exit}' "$HERE/manifest.txt" 2>/dev/null)
     # an earlier install (any release) still labelled installed, with its backup, but the file is
     # neither that backup nor anything we know we wrote: changed by another tool
@@ -287,7 +302,7 @@ file_state_set() {
 file_state() { file_state_set "$1"; echo "$fs"; }
 write_rec() {   # path orig "new recipe"...   (atomic)
     wr_f=$(rec_name "$1"); shift
-    mkdir -p "$BASE/applied" && printf '%s\n' "$@" > "$wr_f.new" && mv -f "$wr_f.new" "$wr_f" && sync
+    mkdir -p "${wr_f%/*}" && printf '%s\n' "$@" > "$wr_f.new" && mv -f "$wr_f.new" "$wr_f" && sync
 }
 
 # Link targets (manifest kind "link"; the recipe column is what the link points to): a symbolic
@@ -871,6 +886,18 @@ owned_left() {
     rm -f "$ROOT/tmp/cmutune.rl.$$"
     return $rl
 }
+# Nothing of the item was ever ours to put back (no backup, no record): a foreign file of it is just the
+# car's own, such as a custom boot logo from before the install. Links and renamed files keep neither: not told.
+item_unowned() {
+    manifest_lines "$1" > "$ROOT/tmp/cmutune.u.$$"
+    iu=0
+    while read -r _ path kind recipe; do
+        case "$kind" in link|hide) iu=1;; esac
+        [ ! -e "$(rec_name "$path")" ] && [ ! -e "$(backup_name "$path")" ] || iu=1
+    done < "$ROOT/tmp/cmutune.u.$$"
+    rm -f "$ROOT/tmp/cmutune.u.$$"
+    return $iu
+}
 owned_off() {
     ro_rc=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.ro.$$"
@@ -997,7 +1024,7 @@ item_on() {
             orig=$r_orig; src=$b; keep="$r_new $r_recipe"
         else
             orig=$cur; src=$ROOT$path; keep=
-            { cp -p "$ROOT$path" "$b.tmp" && [ "$(md5 "$b.tmp")" = "$orig" ] && mv -f "$b.tmp" "$b"; } 2>/dev/null ||
+            { mkdir -p "${b%/*}" && cp -p "$ROOT$path" "$b.tmp" && [ "$(md5 "$b.tmp")" = "$orig" ] && mv -f "$b.tmp" "$b"; } 2>/dev/null ||
                 { rm -f "$b.tmp"; err "backup failed: $path"; on_rc=1; break; }
         fi
         out=$ROOT/tmp/cmutune.out.$$

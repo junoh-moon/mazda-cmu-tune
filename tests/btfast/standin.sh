@@ -5,6 +5,8 @@ F=${CMUTUNE_ROOT:?fixture root required}
 case "$#:$1" in 1:get|1:on|1:off) ;; *) exit 2;; esac
 echo "$1" >> "$F/setting.calls"
 [ -f "$F/setting" ] || exit 1
+# "on" also fails when the value is already ours: the client flushes and reads back again.
+[ "$1:$(cat "$F/setting")" != on:2000 ] || [ ! -f "$F/setting.failon" ] || exit 1
 case "$1:$(cat "$F/setting")" in
     on:5000|off:2000)
         [ ! -f "$F/setting.fail$1" ] || exit 1

@@ -341,9 +341,17 @@ hide_state() {
 SETTING_TOOL=$BASE/btfast-set
 SETTING_LIB=/jci/lib/libjcisettings.so   # the client library the tool calls: stock-md5.txt pins it
 SETTING_USER=/jci/bca/svcjcibca.so       # the reader the value was examined for; pinned too, for on
-setting_pinned() {   # folder holding the tool and its md5
+setting_pinned() {   # folder holding the tool and its md5; the installed copy must also be executable
+    setting_bytes "$1" && { [ "$1" != "$BASE" ] || [ -x "$SETTING_TOOL" ]; }
+}
+setting_bytes() {
     sp_pin=$(cat "$1/btfast-set.md5" 2>/dev/null)
     [ "${#sp_pin}" = 32 ] && [ ! -L "$1/btfast-set" ] && [ "$(md5 "$1/btfast-set")" = "$sp_pin" ]
+}
+setting_mode() {   # the installed tool with its pinned bytes but no execute permission: put that back
+    setting_bytes "$BASE" || return 1
+    [ -x "$SETTING_TOOL" ] || { lock_mounts; chmod 0755 "$SETTING_TOOL" 2>/dev/null && sync; }
+    setting_pinned "$BASE"
 }
 setting_store() {   # the stick's tool into $BASE; what is there already may be another version
     [ "$HERE" != "$BASE" ] && setting_pinned "$HERE" || return 1
@@ -360,6 +368,7 @@ setting_ask() {   # get | on | off: stock, ours or other:N; nothing when there i
 }
 # Until the service answers, at most about $1 s (at boot it starts after stage_1.sh, so after boot.sh)
 setting_wait() {
+    setting_mode   # a tool that cannot run would never answer
     read -r sw_t _ < /proc/uptime; sw_end=$((${sw_t%%.*} + $1))
     while [ -z "$(setting_ask get)" ]; do
         read -r sw_t _ < /proc/uptime
@@ -398,6 +407,8 @@ setting_on() {   # item key stock:ours (after item_precheck)
         if [ "$so_had" = yes ]; then say "$1: already on"; else say "on : $2"; fi
         return 0
     fi
+    # it was ours before this run: a failed reapply is no reason to turn it off
+    [ "$sc_v" != ours ] || { err "$1: not confirmed again; left as it was"; return 1; }
     # not confirmed: back to the stock value; without an answer the record stays (state mixed)
     if setting_off "$2" > /dev/null; then err "$1: not turned on; the stock value is in place"
     else err "$1: not turned on and the stock value is not confirmed (state $(item_state "$1"))"; fi
@@ -407,7 +418,7 @@ setting_off() {   # key
     lock_mounts
     [ -f "$(rec_name "$1")" ] || { setting_drop; say "$1: already off"; return 0; }
     setting_stock "$SETTING_LIB" || return 1
-    setting_pinned "$BASE" || setting_store ||
+    setting_mode || setting_store ||
         { err 'the btfast tool is missing or damaged; the stock value is not confirmed'; return 1; }
     so_v=$(setting_ask off)
     case "$so_v" in

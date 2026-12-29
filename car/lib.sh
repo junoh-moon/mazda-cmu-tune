@@ -414,13 +414,18 @@ setting_on() {   # item key stock:ours (after item_precheck)
     else err "$1: not turned on and the stock value is not confirmed (state $(item_state "$1"))"; fi
     return 1
 }
-setting_off() {   # key
+setting_off() {   # key [retry]: only for undoing an isolated change during failed INSTALL
     lock_mounts
     [ -f "$(rec_name "$1")" ] || { setting_drop; say "$1: already off"; return 0; }
     setting_stock "$SETTING_LIB" || return 1
     setting_mode || setting_store ||
         { err 'the btfast tool is missing or damaged; the stock value is not confirmed'; return 1; }
     so_v=$(setting_ask off)
+    if [ -z "$so_v" ] && [ "${2:-}" = retry ]; then
+        # The client reads before writing and flushes even an already-stock value.
+        say 'btfast: no reply during rollback; retrying off once'
+        so_v=$(setting_ask off)
+    fi
     case "$so_v" in
         stock) sync; rm -f "$(rec_name "$1")" && setting_drop && sync && say "off: $1"; return;;
         other:*) err "$1 is ${so_v#other:}: changed by another tool; left as it is";;

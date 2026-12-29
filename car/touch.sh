@@ -653,7 +653,7 @@ restore_bt() {
         { err 'cannot verify the Bluetooth setting on the USB'; return 1; }
     case "$1" in
         on) setting_precheck_on "$bt_key" && setting_on btfast "$bt_key" 5000:2000;;
-        off) setting_off "$bt_key";;
+        off) setting_off "$bt_key" retry;;
     esac
 }
 

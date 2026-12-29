@@ -2774,10 +2774,10 @@ checkv 'opt-ins: interrupted opt-in and failed compensation: AA DR failure resto
 rm -f "$F/setting.failoff"
 # A successful write must be undone even when the next read fails once.
 opt_start off off; optins off on; rm -f "$F/setting.calls"
-echo "grep -q '^== menu 3 exit=0' '$LOG_U' && ! grep -q '^install: stopped' '$LOG_U' && touch '$F/refuse_next_read' '$F/read_armed'" > "$F/reb.hook"
+echo "grep -q '^== menu 3 exit=0' '$LOG_U' && ! grep -q '^install: stopped' '$LOG_U' && touch '$F/refuse_next_read'" > "$F/reb.hook"
 opt_reinstall_fails; rm -f "$F/reb.hook" "$F/refuse_next_read"
 checkv 'opt-ins: one missed read after confirmed enable still restores stock' \
-    '[ -f "$F/read_armed" ] && stopped_at "AA DR" && grep -qx off "$F/setting.calls" && opts_are off off && ! bt_rec && pin_ok' "$bt_seen"
+    'grep -qx "missed off" "$F/setting.calls" && [ "$(grep -cx off "$F/setting.calls")" = 2 ] && grep -q "retrying off once" "$LOG_U" && stopped_at "AA DR" && opts_are off off && ! bt_rec && pin_ok' "$bt_seen"
 # Losing the USB manifest during AA DR must never send a setting through the file editor.
 opt_start off on; optins off off
 cat > "$F/btmount" <<'EOF'

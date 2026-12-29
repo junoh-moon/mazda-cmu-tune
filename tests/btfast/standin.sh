@@ -4,8 +4,9 @@
 F=${CMUTUNE_ROOT:?fixture root required}
 case "$#:$1" in 1:get|1:on|1:off) ;; *) exit 2;; esac
 echo "$1" >> "$F/setting.calls"
-if [ "$1" = get ] && [ -f "$F/refuse_next_read" ]; then
-    rm -f "$F/refuse_next_read"; echo missed >> "$F/setting.calls"; exit 1
+# work() in car/btfast-set.c reads the current value before every command.
+if [ -f "$F/refuse_next_read" ]; then
+    rm -f "$F/refuse_next_read"; echo "missed $1" >> "$F/setting.calls"; exit 1
 fi
 [ -f "$F/setting" ] || exit 1
 # "on" also fails when the value is already ours: the client flushes and reads back again.

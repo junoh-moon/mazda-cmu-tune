@@ -16,10 +16,21 @@ for f in "$PKG/btfast-set" "$PKG/btfast-set.md5" "$RF/jci/settings/settings" "$R
     [ -f "$f" ] || { echo "FAIL missing $f (a skipped test counts as failed)"; exit 1; }
 done
 T=$(mktemp -d /tmp/btfast.XXXXXX); SRV="$T/data"
-stop() { pkill "-$1" -f 'uri=serve[r]://' 2>/dev/null; n=0
-    while pgrep -f 'uri=serve[r]://' >/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n+1)); done
-    ! pgrep -f 'uri=serve[r]://' >/dev/null || pkill -KILL -f 'uri=serve[r]://'; }
-trap 'stop KILL; rm -rf "$T"' EXIT
+# Signal only our own server (up records its PID; PRoot has no PID namespace), never its PRoot: that one
+# ends by itself after the server and removes its bind placeholders from the stock root. server.up lasts until then.
+stop() { for sig in "$1" KILL; do
+        [ -e "$T/server.up" ] || return 0
+        kill "-$sig" "$(cat "$T/tmp/server.pid")" 2>/dev/null; n=0
+        while [ -e "$T/server.up" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n+1)); done
+    done
+    [ ! -e "$T/server.up" ] || { failn=$((failn+1)); echo 'FAIL the PRoot of the settings server did not end'; }; }
+# Another run's server, as far as its command line tells: it must outlive this test's stops
+mkdir "$T/uri=server:"; : > "$T/uri=server:/other"; tail -f "$T/uri=server://other" & decoy=$!
+w=; trap 'kill "$decoy" $w 2>/dev/null; stop KILL; rm -rf "$T"' EXIT
+trap 'exit 1' HUP INT TERM
+# The shared stock root (PRoot puts bind placeholders of mode 0 there and removes them when it ends)
+root_list() { find "$RF" \( -type d -printf '%P d %m\n' -o -printf '%P %y %m %s %l\n' \) 2>&1 | sort; }
+root_list > "$T/root.before"
 mkdir -p "$T/data" "$T/dp/cmu-tune" "$T/tmp" "$T/cfg" "$T/usb"
 cp -r "$RF/jci/settings/configurations/." "$T/cfg/"; cp "$RF/jci/settings/Configuration.xml" "$T/"; chmod -R u+w "$T"
 cp -r "$PKG" "$T/usb/cmutune"
@@ -31,7 +42,9 @@ guest() { PROOT_NO_SECCOMP=1 "$MX5DR_PROOT" -q "$QEMU_ARM" -r "$RF" -b "$T/data:
 # the library functions, as car/menu and car/boot.sh call them (HERE = the stick, or $BASE at boot)
 lib() { guest /bin/sh -c 'HERE=$1; . "$HERE/lib.sh"; shift; "$@"' sh "${HERE_AT:-/mnt/cmutune}" "$@" 2>&1; }
 peek() { guest LD_LIBRARY_PATH=/jci/lib /mnt/peek "$@" 2>/dev/null | sed -n 's/^peek=//p'; }
-up() { guest LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib /jci/settings/settings --uri=server:// --proxy=tcpip:// </dev/null >"$T/srv.log" 2>&1 &
+up() { rm -f "$T/tmp/server.pid"; : > "$T/server.up"
+    { guest /bin/sh -c 'echo $$ > /tmp/server.pid; export LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib
+        exec /jci/settings/settings --uri=server:// --proxy=tcpip://' </dev/null >"$T/srv.log" 2>&1; rm -f "$T/server.up"; } &
     n=0; while [ -z "$(peek 2>/dev/null)" ] && [ "$n" -lt 40 ]; do sleep 1; n=$((n+1)); done; }
 REC=$T/dp/cmu-tune/applied/com__jci__blm__bca__incomingConnTimeout.rec
 STORE=$SRV/com/jci/cpp/settings/F43AC577.bin
@@ -43,6 +56,10 @@ check 'factory value 5000' '[ "$(peek)" = 5000 ]'
 check 'state off without a record' '[ "$(lib item_state btfast)" = off ]'
 o=$(lib item_on btfast); rc=$?
 check 'apply: 5000 -> 2000, recorded, state on' '[ "$rc" = 0 ] && [ "$(peek)" = 2000 ] && [ -f "$REC" ] && [ "$(lib item_state btfast)" = on ]'
+rm -f "$T/dp/cmu-tune/btfast-set"
+check 'tool gone from the car: a status read says mixed and does not put it back' '[ "$(lib item_state btfast)" = mixed ] && [ ! -e "$T/dp/cmu-tune/btfast-set" ]'
+o=$(lib item_on btfast); rc=$?
+check 'tool gone from the car: apply puts it back' '[ "$rc" = 0 ] && [ "$(lib item_state btfast)" = on ]'
 other=$(peek other)
 stop KILL; up
 check 'apply survives a killed server (power cut)' '[ "$(peek)" = 2000 ] && [ "$(lib item_state btfast)" = on ]'
@@ -59,7 +76,7 @@ o=$(lib item_off btfast); rc=$?
 check 'server away: restore refused, record kept' '[ "$rc" != 0 ] && [ -f "$REC" ]'
 mv "$T/usb/cmutune" "$T/usb/away"
 (sleep 5; up) & w=$!
-o=$(HERE_AT=/data_persist/cmu-tune lib eval 'setting_wait 90; item_off btfast'); rc=$?; wait "$w"
+o=$(HERE_AT=/data_persist/cmu-tune lib eval 'setting_wait 90; item_off btfast'); rc=$?; wait "$w"; w=
 mv "$T/usb/away" "$T/usb/cmutune"
 check 'restore from the car alone, waiting for the server' '[ "$rc" = 0 ] && [ "$(peek)" = 5000 ] && [ ! -e "$REC" ] && [ ! -e "$T/dp/cmu-tune/btfast-set" ]'
 stop KILL; up
@@ -93,5 +110,8 @@ sed 's/74.00.324/74.00.331/' "$RF/jci/version.ini" > "$T/version.ini"; VERI=$T/v
 o=$(lib item_on btfast); rc=$?; VERI=$RF/jci/version.ini
 check 'another firmware: refused, unchanged' '[ "$rc" != 0 ] && echo "$o" | grep -q "firmware is not" && [ "$(peek)" = 5000 ] && [ ! -e "$REC" ]'
 check 'store file present, the stock root untouched' '[ -s "$STORE" ] && [ ! -e "$RF/data_persist/cmu-tune" ]'
+stop TERM; root_list > "$T/root.after"; o=$(diff "$T/root.before" "$T/root.after")
+check 'every PRoot has cleaned up: the stock root as before, all of it readable' '[ -z "$o" ] && [ -z "$(find "$RF" ! -type l ! -readable)" ]'
+check 'a process of another run with the same argument was left alone' 'kill -0 "$decoy" 2>/dev/null'
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

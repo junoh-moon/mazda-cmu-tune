@@ -1321,6 +1321,21 @@ o=$(menu 3)
 check 'btfast: the file turns it on' '[ "$(val)" = 2000 ] && echo "$o" | grep -q "^on : com/jci" && [ "$(bt)" = on ]'
 o=$(menu 3)
 check 'btfast: reinstall keeps it on' '[ "$(val)" = 2000 ] && [ "$(bt)" = on ]'
+# a status read only reads, whatever is left of the tool on the car and whatever the firmware
+blist() { find "$B" -printf '%p %y %m %s %T@\n' | sort; }
+cp -p "$F/jci/version.ini" "$F.ver"; sed 's/74.00.324/74.00.331/' "$F.ver" > "$F/jci/version.ini"
+for c in missing damaged; do
+    if [ "$c" = missing ]; then rm -f "$B/btfast-set" "$B/btfast-set.md5"; else echo '# damaged' > "$B/btfast-set"; fi
+    rm -f "$F/setting.calls"; blist > "$F.b1"; o=$(menu); blist > "$F.b2"
+    checkv "btfast: tool $c on the car, other firmware: status mixed, nothing written or run" 'echo "$o" | grep -q MISMATCH && echo "$o" | grep -q "^btfast    : mixed" && cmp -s "$F.b1" "$F.b2" && [ ! -e "$F/setting.calls" ]' 'echo "$o" | grep -E "MISMATCH|^btfast"; diff "$F.b1" "$F.b2"'
+done
+mv "$F.ver" "$F/jci/version.ini"; rm -f "$F.b1" "$F.b2"
+o=$( (flock -n 8 && "$SHELL_BIN" -c 'HERE=$1; . "$HERE/lib.sh"; setting_store' sh "$PKG") 8<> "$F/tmp/.mx5dr-mount.lock" 2>&1); rc=$?
+check 'btfast: the tool is not put on the car while another installer holds the lock' '[ "$rc" != 0 ] && echo "$o" | grep -q "another installer" && grep -q damaged "$B/btfast-set"'
+o=$(menu 4)
+check 'btfast: phase 1 off with a damaged tool on the car: restored with the one on the stick' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$B/btfast-set" ]'
+o=$(menu 3)
+check 'btfast: on again' '[ "$(val)" = 2000 ] && [ "$(bt)" = on ]'
 rm -f "$BT"; o=$(menu 3)
 check 'btfast: reinstall without the file turns it off again' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$B/btfast-set" ]'
 : > "$BT"; o=$(menu 3); mv "$F/setting" "$F/setting.away"

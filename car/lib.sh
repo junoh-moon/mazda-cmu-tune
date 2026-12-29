@@ -312,7 +312,8 @@ hide_state() {
 # The value is read and changed only by the packaged tool (car/btfast-set.c), which asks the running
 # service; it runs from $BASE, where item_on puts it, only while it has its pinned md5.
 # No record = off, and the service is not asked. With a record: off = the stock value, on = ours,
-# foreign = another value (never touched), mixed = no answer: ours, but not known to be restored.
+# foreign = another value (never touched), mixed = no answer or no intact tool in $BASE: ours, but
+# not known to be restored. Reading the state writes nothing; only on and off put the tool there.
 SETTING_TOOL=$BASE/btfast-set
 SETTING_LIB=/jci/lib/libjcisettings.so   # the client library the tool calls: stock-md5.txt pins it
 SETTING_USER=/jci/bca/svcjcibca.so       # the reader the value was examined for; pinned too, for on
@@ -322,6 +323,7 @@ setting_pinned() {   # folder holding the tool and its md5
 }
 setting_store() {   # the stick's tool into $BASE; what is there already may be another version
     [ "$HERE" != "$BASE" ] && setting_pinned "$HERE" || return 1
+    lock_mounts
     ! { setting_pinned "$BASE" && cmp -s "$HERE/btfast-set.md5" "$SETTING_TOOL.md5"; } || return 0
     { mkdir -p "$BASE" && cp "$HERE/btfast-set" "$SETTING_TOOL.new" && chmod 0755 "$SETTING_TOOL.new" &&
       cp "$HERE/btfast-set.md5" "$SETTING_TOOL.md5.new" && sync && mv -f "$SETTING_TOOL.new" "$SETTING_TOOL" &&
@@ -329,7 +331,7 @@ setting_store() {   # the stick's tool into $BASE; what is there already may be 
 }
 setting_drop() { rm -f "$SETTING_TOOL" "$SETTING_TOOL.new" "$SETTING_TOOL.md5" "$SETTING_TOOL.md5.new"; }
 setting_ask() {   # get | on | off: stock, ours or other:N; nothing when there is no answer or it failed
-    setting_pinned "$BASE" || setting_store || return 0
+    setting_pinned "$BASE" || return 0
     LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "$SETTING_TOOL" "$1" 2>/dev/null | sed -n 's/^btfast=//p'
 }
 # Until the service answers, at most about $1 s (at boot it starts after stage_1.sh, so after boot.sh)
@@ -381,6 +383,8 @@ setting_off() {   # key
     lock_mounts
     [ -f "$(rec_name "$1")" ] || { setting_drop; say "$1: already off"; return 0; }
     setting_stock "$SETTING_LIB" || return 1
+    setting_pinned "$BASE" || setting_store ||
+        { err 'the btfast tool is missing or damaged; the stock value is not confirmed'; return 1; }
     so_v=$(setting_ask off)
     case "$so_v" in
         stock) sync; rm -f "$(rec_name "$1")" && setting_drop && sync && say "off: $1"; return;;

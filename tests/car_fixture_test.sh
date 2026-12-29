@@ -1336,7 +1336,8 @@ echo "\$1" >> "$F/setting.calls"
 v=\$(cat "$F/setting")
 case "\$1:\$v" in
     on:5000) [ ! -f "$F/setting.fail" ] || exit 1; echo 2000 > "$F/setting";;
-    off:2000) [ ! -f "$F/setting.fail" ] || exit 1; echo 5000 > "$F/setting";;
+    off:2000) [ ! -f "$F/setting.fail" ] || exit 1; echo 5000 > "$F/setting"
+        [ ! -f "$F/setting.cut" ] || exit 1;;   # ended between set and flush: 5000 only in the service's memory
     on:2000|off:5000|get:*) ;;
     *) exit 1;;
 esac
@@ -1389,6 +1390,11 @@ rm -f "$B"/logs/rollback-*.txt; mv "$F/setting.away" "$F/setting"; boot
 check 'btfast: the next boot restores it' '[ "$(val)" = 5000 ] && [ ! -f "$PROB" ] && grep -q "^result=restored" "$B"/logs/rollback-*.txt && [ ! -e "$B/btfast-set" ]'
 rm -f "$B"/logs/rollback-*.txt; o=$(menu 3); echo 2 > "$PROB"; rm -f "$BT"; boot
 check 'btfast: two unconfirmed boots roll it back too, without the stick' '[ "$(val)" = 5000 ] && [ ! -f "$PROB" ]'
+rm -f "$B"/logs/rollback-*.txt; : > "$BT"; o=$(menu 3); echo 2 > "$PROB"; : > "$F/setting.cut"; boot; rm -f "$F/setting.cut"
+checkv 'btfast: a rollback cut before its flush stays pending although 5000 is read back' '[ "$(val)" = 5000 ] && [ "$(bt)" = mixed ] && [ -f "$PROB" ] && grep -q "^result=incomplete.*optional_left=btfast" "$B"/logs/rollback-*.txt' 'bt; cat "$B"/logs/rollback-*.txt'
+o=$(menu 8); check 'btfast: delete all refused after the cut' 'echo "$o" | grep -q "nothing deleted" && [ -x "$B/btfast-set" ]'
+rm -f "$B"/logs/rollback-*.txt; echo 2000 > "$F/setting"; boot   # the restart lost the unflushed value
+check 'btfast: the next boot restores what the cut lost' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -f "$PROB" ] && grep -q "^result=restored" "$B"/logs/rollback-*.txt'
 rm -f "$B"/logs/rollback-*.txt; : > "$BT"; o=$(menu 3); echo 3000 > "$F/setting"; o=$(menu 4)
 check 'btfast: changed by another tool after apply: foreign, left alone, phase 1 off goes on' '[ "$(bt)" = foreign ] && [ "$(val)" = 3000 ] && echo "$o" | grep -q "^Phase 1 off"'
 echo 2000 > "$F/setting"; o=$(menu 4); rm -f "$BT" "$F/setting.calls"

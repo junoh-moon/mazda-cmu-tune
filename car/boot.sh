@@ -20,7 +20,8 @@ rollback() {
         console_off || echo 'WARN: syslog console line left quiet'
         for it in menus cache meters xmvoice noradio cpidle camwarn logquiet usbquiet uiprobe aafade radio btfast; do   # optional items (car/menu OPTIONAL)
             # btfast needs the stock settings service, which starts after stage_1.sh (sm.conf): wait
-            # for it, last and with / read-only again. No answer: incomplete, the next boot retries.
+            # for it, last and with / read-only again. No answer or no confirmed flush: it stays mixed,
+            # the rollback incomplete, and the next boot retries.
             if [ "$it" = btfast ] && [ "$(item_state btfast)" = mixed ]; then
                 finish_mounts; setting_wait "${CMUTUNE_SETTING_WAIT:-90}"
             fi

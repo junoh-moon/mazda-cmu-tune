@@ -49,7 +49,9 @@ install_runtime() {
         cp "$BASE/manifest.txt" "$BASE/legacy-manifest.txt.new" && mv -f "$BASE/legacy-manifest.txt.new" "$BASE/legacy-manifest.txt" ||
             fail 'cannot keep the old manifest'
     fi
-    for f in legacy.txt lib.sh manifest.txt profiler.sh boot.sh stock-md5.txt; do
+    # Automatic rollback can identify and reverse the camera edit after losing its record.
+    mkdir -p "$BASE/recipes" || fail 'cannot create the rollback recipe folder'
+    for f in legacy.txt recipes/camwarn.bin lib.sh manifest.txt profiler.sh boot.sh stock-md5.txt; do
         cp "$HERE/$f" "$BASE/$f.new" && mv -f "$BASE/$f.new" "$BASE/$f" || fail "cannot copy $f"
     done
     chmod 0755 "$BASE/boot.sh" "$BASE/profiler.sh"

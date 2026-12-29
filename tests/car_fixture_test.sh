@@ -408,10 +408,17 @@ rm -f "$MARK"
 o=$(menu 3)
 check 'camwarn: reapply without marker restores banner' 'cmp -s "$F$CAM" "$ROOTFS$CAM"'
 : > "$MARK"; o=$(menu 3); rm -f "$MARK"
+camrec=$F/data_persist/cmu-tune/applied/jci__nativegui__svcjcinativegui.so.rec
+rm -f "$camrec"
+check 'camwarn: patch with only its backup left is still on' 'menu | grep -q "^camwarn   : on" && [ ! -e "$camrec" ]'
+o=$(menu 3)
+check 'camwarn: unmarked install with backup alone restores banner' 'cmp -s "$F$CAM" "$ROOTFS$CAM"'
+: > "$MARK"; o=$(menu 3); rm -f "$MARK"
 # A v1.6.18 REMOVE forgets the backup and record without restoring this target.
 rm -f "$F/data_persist/cmu-tune/backup/jci__nativegui__svcjcinativegui.so.orig" \
       "$F/data_persist/cmu-tune/applied/jci__nativegui__svcjcinativegui.so.rec"
 check 'camwarn: older REMOVE left the known patch' '[ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]'
+check 'camwarn: known patch with no backup is visible without writing' 'menu | grep -q "^camwarn   : on" && [ ! -e "$camrec" ]'
 o=$(menu 3)
 check 'camwarn: unmarked install restores unrecorded patch' 'cmp -s "$F$CAM" "$ROOTFS$CAM" && menu | grep -q "^camwarn   : off"'
 o=$(menu 4)
@@ -894,6 +901,7 @@ check 'phase1 needs profiler: refused while profiler off' 'echo "$o" | grep -q "
 o=$(menu 1 3)
 rm -f "$MARK"
 check 'camwarn: active on probation' '[ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]'
+rm -f "$camrec"   # boot must recover without the USB even when only the backup survives
 check 'probation: armed at 0' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 0 ]'
 check 'probation: runtime copied' '[ -x "$F/data_persist/cmu-tune/boot.sh" ] && [ -f "$F/data_persist/cmu-tune/manifest.txt" ]'
 boot() { CMUTUNE_POLL_END=0 CMUTUNE_CONFIRM_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/boot.sh" >/dev/null 2>&1; }

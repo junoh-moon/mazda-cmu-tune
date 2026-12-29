@@ -223,6 +223,13 @@ read_rec() {
         [ -n "$r_orig" ] && [ -n "$r_new" ] && return 0
     fi
     r_orig=; r_new=; r_recipe=; rr_legacy=0
+    # An older REMOVE can leave the warning hidden without a record, with or
+    # without its backup. Recognize only the exact reversible camera edit.
+    # A status query never writes; item_precheck runs bin_adopt before restore.
+    if [ "$1" = /jci/nativegui/svcjcinativegui.so ] && [ -n "$rr_cur" ] && [ ! -f "$rr_f" ]; then
+        r_orig=$(awk -v cur="$rr_cur" '$1=="md5" && $3==cur {print $2; exit}' "$HERE/recipes/camwarn.bin" 2>/dev/null)
+        if [ -n "$r_orig" ]; then r_new=$rr_cur; r_recipe=legacy; return 0; fi
+    fi
     rr_b=$(backup_name "$1"); rr_bm=$(md5 "$rr_b")
     rr_when=$(awk -v t="$1" '$2==t {print ($1=="profiler" ? "profiler" : "phase1"); exit}' "$HERE/manifest.txt" 2>/dev/null)
     # an earlier install (any release) still labelled installed, with its backup, but the file is

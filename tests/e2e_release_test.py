@@ -329,7 +329,7 @@ PLACES = (
      r'|waa_arm|start_waa|stop_waa|waa_export)\.sh|(edit_service|edit_autostart|edit_bds|trial_status)\.awk|(bt|firmware)\.sha256'
      r'|mx5dr-sha256)', DR + r'tools/\1'),
     (r'(waa/.+)', DR + r'\1'),
-    (r'cmutune/(legacy\.txt|lib\.sh|manifest\.txt|profiler\.sh|boot\.sh|stock-md5\.txt|meters/.+)', CT + r'\1'),
+    (r'cmutune/(legacy\.txt|lib\.sh|manifest\.txt|profiler\.sh|boot\.sh|stock-md5\.txt|recipes/camwarn\.bin|meters/.+)', CT + r'\1'),
     (r'cmutune/version\.txt', CT + 'installed-version'),
     (r'cmutune/radio-pick', CT + 'radio/pick'),
     (r'cmutune/radio-native', CT + 'radio/pick-native'),
@@ -343,7 +343,7 @@ USB_ONLY = (
      r'|cmutune/(menu|touch\.sh|aatouch\.sh|drivetouch\.sh|smedit\.awk|textedit\.awk)',
      'the installers, screens and tools that run from the stick (analyze_logs.py: on a PC)'),
     (r'cmutune/btfast-set(\.md5)?', 'the opt-in item btfast: copied to the car only when the stick asks for it (CMUTUNE-BTFAST)'),
-    (r'cmutune/recipes/[^/]+|cmutune/radio-native\.md5',
+    (r'cmutune/recipes/(?!camwarn\.bin$)[^/]+|cmutune/radio-native\.md5',
      "what CMU TUNE edits the car's own files with, what the diagnostic module is made from, the md5 the selector's stock path is held to"),
     (r'SHA256SUMS|(libmx5dr(-vimtap|-ldstap)?\.so|mx5dr-(collector|guard|sha256)|tunnels-v1\.bin|waa-recovery)\.sha256',
      'checksums INSTALL checks the stick with'),

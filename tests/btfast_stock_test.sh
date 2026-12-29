@@ -25,6 +25,9 @@ listeners() { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '$4 == "0A" && 
 vacant() { [ -r /proc/net/tcp ] || die 'cannot read /proc/net/tcp'
     [ -z "$(listeners)" ] || die '127.0.0.1:5000 is in use by another settings server'; }
 vacant
+# A nested probe must stop at the lock or the listener. Never let a failed
+# guard turn the probe into a second writer or recursively start more probes.
+[ "${3:-}" != --probe ] || exit 2
 T=$(mktemp -d /tmp/btfast.XXXXXX); SRV="$T/data"
 # Signal only our own server (up records its PID; PRoot has no PID namespace), never its PRoot: that one
 # ends by itself after the server and removes its bind placeholders from the stock root. server.up lasts until then.
@@ -67,12 +70,10 @@ check "no settings server: refused in bounded time (${took} s), nothing recorded
 up
 check 'factory value 5000' '[ "$(peek)" = 5000 ]'
 # this script again beside our server: it must stop before it writes (its own lock = a run that knows no lock)
-if [ -z "${BTFAST_LOCK:-}" ]; then
-    o=$(BTFAST_LOCK=$T/lock timeout -k 20 25 sh "$0" "$RF" "$CC" 2>&1); rc=$?
-    check 'endpoint in use: a second run stops at once, our value unchanged' '[ "$rc" = 1 ] && echo "$o" | grep -q "^FAIL .*127.0.0.1:5000 is in use" && [ "$(peek)" = 5000 ]'
-    o=$(BTFAST_LOCK_WAIT=1 timeout -k 20 25 sh "$0" "$RF" "$CC" 2>&1); rc=$?
-    check 'lock held: a second run waits, then stops, our value unchanged' '[ "$rc" = 1 ] && echo "$o" | grep -q "^FAIL .*lock" && [ "$(peek)" = 5000 ]'
-fi
+o=$(BTFAST_LOCK=$T/lock timeout -k 20 25 sh "$0" "$RF" "$CC" --probe 2>&1); rc=$?
+check 'endpoint in use: a second run stops at once, our value unchanged' '[ "$rc" = 1 ] && echo "$o" | grep -q "^FAIL .*127.0.0.1:5000 is in use" && [ "$(peek)" = 5000 ]'
+o=$(BTFAST_LOCK_WAIT=1 timeout -k 20 25 sh "$0" "$RF" "$CC" --probe 2>&1); rc=$?
+check 'lock held: a second run waits, then stops, our value unchanged' '[ "$rc" = 1 ] && echo "$o" | grep -q "^FAIL .*lock" && [ "$(peek)" = 5000 ]'
 check 'state off without a record' '[ "$(lib item_state btfast)" = off ]'
 o=$(lib item_on btfast); rc=$?
 check 'apply: 5000 -> 2000, recorded, state on' '[ "$rc" = 0 ] && [ "$(peek)" = 2000 ] && [ -f "$REC" ] && [ "$(lib item_state btfast)" = on ]'

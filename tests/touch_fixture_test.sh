@@ -2717,18 +2717,45 @@ opt_start off off; optins on on; dt_off; : > "$F/tt.fail"; touch_run 0 2 1 1 0
 checkv 'opt-ins: DRIVE TOUCH fails, the finished steps stay: the opt-ins now on are told' \
     'stopped_at "DRIVE TOUCH" && opts_are on on && grep -q "Changed: CMU TUNE" "$DLOG"' "$opt_seen"
 reset; dt_on
-# With the tool gone from the car the Bluetooth value reads mixed (not known). A failed install leaves
-# the value the service has, and never turns the option on for an unknown one.
-for v in 5000 2000; do
-    opt_start off on; rm -f "$CTB/btfast-set" "$CTB/btfast-set.md5"; echo $v > "$F/setting"; optins off off; opt_reinstall_fails
-    checkv "opt-ins: Bluetooth state unknown at the press, value $v: the same after a failed REINSTALL, nothing changed" \
-        'stopped_at "AA DR" && [ "$(cat "$F/setting")" = $v ] && grep -q "Nothing was changed" "$DLOG"' "$opt_seen"
+# With the tool gone from the car the Bluetooth value reads mixed: the verified tool of the stick reads
+# it before anything changes. 2000 is the owner's choice and comes back; 5000 with a record is an off
+# whose flush nobody confirmed: the install confirms it (record gone), and that is told as a change.
+bt_rec() { ls "$CTB/applied" | grep -q incomingConnTimeout; }
+bt_lost() { opt_start off on; rm -f "$CTB/btfast-set" "$CTB/btfast-set.md5" "$F/setting.calls"; optins off "$1"; }
+bt_seen="$opt_seen"'; ls "$CTB" "$CTB/applied" | grep -e btfast -e incoming; cat "$F/setting.calls"; true'
+bt_lost off; opt_reinstall_fails
+checkv 'btfast tool lost, value 2000: the same after a failed REINSTALL, nothing changed' \
+    'stopped_at "AA DR" && opts_are off on && bt_rec && grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
+bt_lost off; echo 5000 > "$F/setting"; opt_reinstall_fails
+checkv 'btfast tool lost, value 5000 never confirmed: off confirmed, its record cleared, told as a change' \
+    'stopped_at "AA DR" && opts_are off off && ! bt_rec && grep -q "Changed: CMU TUNE" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
+# the tool is not even copied where this change is not allowed or not planned
+bt_untouched() { opts_are off on && bt_rec && [ ! -e "$CTB/btfast-set" ] && [ ! -e "$F/setting.calls" ]; }
+bt_lost off; sed -i 's/74.00.324/74.00.331/' "$F/jci/version.ini"; touch_run 0 2 1 1 0; cp "$CAR_SM/../version.ini" "$F/jci/version.ini"
+checkv 'btfast tool lost, REINSTALL on another firmware: nothing copied or run' 'bt_untouched && ct_on && ! restarted' "$bt_seen"
+bt_lost off; echo x >> "$F/jci/lib/libjcisettings.so"; touch_run 0 2 1 1 0; cp "$ROOTFS/jci/lib/libjcisettings.so" "$F/jci/lib/"
+checkv 'btfast tool lost, another settings library: stopped before any change, nothing copied or run' \
+    'bt_untouched && ct_on && ! restarted && [ -z "$(calls)" ] && grep -q "Bluetooth setting could not" "$DLOG"' "$bt_seen"
+bt_lost off; dt_off; touch_run 1
+checkv 'btfast tool lost, INSTALL for DRIVE TOUCH only: nothing copied or run' 'bt_untouched && dt_is_on' "$bt_seen"
+reset
+# A settings service that does not answer: the value to go back to is unknown, so nothing starts
+for m in on off; do
+    opt_start off on; optins off $m; mv "$F/setting" "$F/setting.away"; opt_reinstall_fails; mv "$F/setting.away" "$F/setting"
+    checkv "opt-ins: Bluetooth value unknown at the press, marker $m: stopped before any change" \
+        'opts_are off on && bt_rec && ct_on && ! restarted && [ -z "$(calls)" ] && ! grep -q "Installing 1 of" "$DLOG" && grep -q "Bluetooth setting could not" "$DLOG"' "$bt_seen"
 done
+# it answers again after the plan read it as unknown
+opt_start off on; mv "$F/setting" "$F/setting.away"
+echo "grep -q 'Checking the car before' '$DLOG' && [ -f '$F/setting.away' ] && mv '$F/setting.away' '$F/setting'" > "$F/reb.hook"
+opt_reinstall_fails; rm -f "$F/reb.hook"
+checkv 'opt-ins: the settings service recovers during the press: 2000 kept after a failed REINSTALL' \
+    '[ ! -e "$F/setting.away" ] && stopped_at "AA DR" && opts_are off on && grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
 opt_start off off; CMUTUNE_OPT_BACK='camwarn=off btfast=mixed ' sh "$U/cmutune/menu" 3 >/dev/null 2>&1
 check 'opt-ins: a state still unknown is never put back as on' 'opts_are off off'
 # An opt-out that did not work is no finished install: told, not restarted, and REINSTALL tries it again
-opt_start off on; optins off off; dt_off; mv "$F/setting" "$F/setting.away"; touch_run 0 2 1 1 0; mv "$F/setting.away" "$F/setting"
-checkv 'opt-ins: Bluetooth opt-out without the settings service: told, nothing torn down, TouchTune not started' \
+opt_start off on; optins off off; dt_off; : > "$F/setting.failoff"; touch_run 0 2 1 1 0; rm -f "$F/setting.failoff"
+checkv 'opt-ins: Bluetooth opt-out refused by the settings service: told, nothing torn down, TouchTune not started' \
     'stopped_at "CMU TUNE" && ! tt_ran && pin_ok && grep -q "Why: Bluetooth option not turned off" "$DLOG" && grep -q "Try TOOLS, REINSTALL again" "$DLOG" && ! grep -q "Done\. Restarting" "$DLOG"' "$opt_seen"
 reset; dt_on; touch_run 0 2 1 1
 checkv 'opt-ins: REINSTALL again turns Bluetooth off, restarted' 'opts_are off off && restarted' "$opt_seen"
@@ -2739,6 +2766,15 @@ checkv 'opt-ins: camera opt-out with a damaged backup: told, not restarted' \
 reset; touch_run 0 2 1 1
 checkv 'opt-ins: REINSTALL again shows the camera warning, restarted' 'opts_are off off && restarted' "$opt_seen"
 reset
+# A later step that fails after a failed opt-out still takes everything back (the service, which refused
+# during AA TOUCH and CMU TUNE, works again when AA DR is looked at)
+optins off on; ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); optins off off; : > "$F/setting.failoff"
+echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
+echo "[ ! -f '$OA/libpatch-blmjciaapa.so' ] || rm -f '$F/setting.failoff'" > "$F/reb.hook"
+touch_run 1 0; rm -f "$F/reb.hook"
+checkv 'opt-ins: AA DR fails after a failed opt-out: AA TOUCH out, CMU TUNE, Bluetooth and AA DR as before' \
+    '[ ! -e "$F/setting.failoff" ] && grep -q "^WARN: btfast not all original" "$LOG_U" && grep -q "Stopped: AA DR. Not restarted." "$DLOG" && ! restarted && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && sm_is "$CT_STOCK" && prof_on && pin_ok && opts_are off on && grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
+rm -f "$F/setting.failoff"; echo "$(car_v)" > "$U/bundle-version"; reset
 optins on on; ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); optins off off; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
 checkv 'opt-ins: AA DR fails after AA TOUCH turned CMU TUNE off and on: as before, nothing changed' \

@@ -121,7 +121,7 @@ profiler_off() {
 OPTIONAL='menus cache meters xmvoice noradio cpidle camwarn logquiet usbquiet uiprobe aafade radio btfast'
 # Whether an opt-in item is wanted: its marker file at the USB root; while touch.sh puts a failed
 # install back, the state it had before (CMUTUNE_OPT_BACK, touch.sh opt_ins), whatever the markers say.
-# Only a state read as on counts: btfast mixed is a value nobody could read, never a choice.
+# Only a state read as on counts: touch.sh starts with btfast mixed only when the value is stock (bt_known).
 opted_in() {   # item marker
     case " ${CMUTUNE_OPT_BACK:-} " in
         *" $1=on "*) return 0;;

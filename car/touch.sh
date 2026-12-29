@@ -2055,7 +2055,9 @@ main_menu() {
     fi
     prof=$(field "$(state 'profiler  :')")
     case "$p1:$prof" in
-        on:*|off:off) ;;
+        on:*) ;;
+        # An older REMOVE can clear both stages while leaving newer edits.
+        off:off) if optional_left_screen; then do_fix; return 0; fi;;
         off:*) if optional_left_screen || ! ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then do_fix; return 0; fi;;
         # a partly updated car under a newer stick takes the normal update path (review F1);
         # any other mixed state is an unfinished install or removal: FIX

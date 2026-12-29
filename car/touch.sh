@@ -1361,7 +1361,17 @@ do_tools() {   # return 1 = BACK to More
 # An optional item is not original, in the last reading of state (both callers have just made one:
 # a reading per item asked a silent settings service again each time)
 optional_left_screen() {
-    awk -v keep=" ${1:-} " '/^(menus|cache|meters|xmvoice|noradio|cpidle|camwarn|logquiet|usbquiet|uiprobe|aafade|radio|btfast) *:/ && $3 ~ /^(on|mixed)$/ {
+    # opt_state counts the radio directory itself as mixed. At first install
+    # a lone initialization marker with stock scripts needs no repair.
+    init_only=no
+    if [ "${2:-}" = first ] && [ ! -L "$RADIO" ] &&
+        [ -f "$RADIO/initializing" ] && [ ! -L "$RADIO/initializing" ] &&
+        [ "$(ls -A "$RADIO")" = initializing ] && [ "$(item_state radio)" = off ]; then
+        init_only=yes
+    fi
+    awk -v keep=" ${1:-} " -v init="$init_only" '
+        $1 == "radio" && $3 == "mixed" && init == "yes" {next}
+        /^(menus|cache|meters|xmvoice|noradio|cpidle|camwarn|logquiet|usbquiet|uiprobe|aafade|radio|btfast) *:/ && $3 ~ /^(on|mixed)$/ {
             if ($3 != "on" || !index(keep, " " $1 "=on ")) f = 1
         }
         END {exit !f}' "$OUT.st"
@@ -2086,7 +2096,7 @@ main_menu() {
     case "$p1:$prof" in
         on:*) ;;
         # An older REMOVE can clear both stages while leaving newer edits.
-        off:off) if optional_left_screen; then do_fix; return 0; fi;;
+        off:off) if optional_left_screen '' first; then do_fix; return 0; fi;;
         off:*) if optional_left_screen || ! ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then do_fix; return 0; fi;;
         # a partly updated car under a newer stick takes the normal update path (review F1);
         # any other mixed state is an unfinished install or removal: FIX

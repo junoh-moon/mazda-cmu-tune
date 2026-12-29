@@ -380,7 +380,16 @@ for radio_file in jci/scripts/start_wifi.sh jci/scripts/check-config.sh \
 done
 mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/initializing"
 mkdir -p "$F/lib/firmware/updates"; : > "$F/lib/firmware/updates/foreign"
+# radio_clean_images (car/lib.sh) removes this older image. A diagnostic
+# marker must not mask it when an earlier removal left both stages off.
+: > "$F/data_persist/cmu-tune/radio/fw-tim.bin"
+touch_run 0
+checkv 'radio image beside initializing: offer FIX, LATER keeps the image' \
+    'grep -q "FIX puts the original files back" "$DLOG" && [ -f "$F/data_persist/cmu-tune/radio/fw-tim.bin" ] && ! restarted' 'tails "$DLOG"'
+rm -f "$F/data_persist/cmu-tune/radio/fw-tim.bin"
 : > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
+checkv 'radio initializing alone: INSTALL is offered without FIX' \
+    'grep -q "^plan: " "$LOG_U" && ! grep -q "FIX puts the original files back" "$DLOG"' 'tails "$DLOG"'
 checkv 'foreign search folder: no challenger setup notice' \
     '! grep -q "Wi-Fi firmware setup skipped" "$DLOG" && left' 'tails "$DLOG"'
 checkv 'an interrupted diagnostic init adds no notice: the next start settles it by itself' \

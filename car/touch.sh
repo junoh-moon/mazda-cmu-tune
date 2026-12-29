@@ -653,11 +653,20 @@ step_fail() {
     log_line "install: stopped at $1 ($2)"
     mixed=no
     if [ "$1" != DRIVE_TOUCH ] && [ -z "${3:-}" ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
-        # An interrupted change has no success line. Count only a verified
-        # transition, never a failed read or an already-enabled setting.
+        # A setting alone never requires taking down phase 1. Run the same
+        # locked item actions in a subshell; the final snapshot reports any
+        # refusal, and the record stays available for a later restore.
         case "$CT_RAN:$CT_WROTE: $OPT_START" in
-            yes:no:*" btfast=on "*) [ "$(setting_ask get)" != stock ] || CT_WROTE=yes;;
-            yes:no:*) if [ "$BT_PENDING" = yes ] && [ "$(setting_ask get)" = ours ]; then CT_WROTE=yes; fi;;
+            yes:no:*" btfast=on "*)
+                if [ "$BT_CHANGED" = yes ] || [ "$(setting_ask get)" = stock ]; then
+                    (item_on btfast) > "$OUT" 2>&1
+                    log_block 'restore btfast on' "$OUT"
+                fi;;
+            yes:no:*)
+                if [ "$BT_CHANGED" = yes ] && [ "$(setting_ask get)" = ours ]; then
+                    (item_off btfast) > "$OUT" 2>&1
+                    log_block 'restore btfast off' "$OUT"
+                fi;;
         esac
         # back toward the start only if phase 1 wrote something this run (CT_WROTE, review
         # 2026-12-09 round 2 F3); a step that failed without writing leaves the car as it was
@@ -717,8 +726,9 @@ ct_apply() {
     CMUTUNE_RADIO_REARM=0; [ "${1:-}" != reinstall ] || CMUTUNE_RADIO_REARM=1
     export CMUTUNE_RADIO_REARM
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
-    grep -q -e '^on : ' -e '^off: ' "$OUT" && CT_WROTE=yes
-    grep -q '^FAIL: btfast: not turned on and the stock value is not confirmed' "$OUT" && BT_PENDING=yes
+    # File and console writes require full rollback; setting keys are separate.
+    grep -qE '^(on : |off: )(/|syslog )' "$OUT" && CT_WROTE=yes
+    grep -qE '^(on : |off: )com/jci/|^FAIL: btfast: not turned on and the stock value is not confirmed' "$OUT" && BT_CHANGED=yes
     ! grep -q '^WARN: btfast not all original (\(on\|mixed\))' "$OUT" || CT_OPTOUT='Bluetooth option not turned off'
     ! grep -q '^WARN: camwarn could not restore' "$OUT" || CT_OPTOUT='camera warning still hidden'
     unset CMUTUNE_RADIO_REARM
@@ -812,7 +822,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         note "Nothing to install.\nEverything is up to date.\nNothing was changed.$CT_RADIO_NOTE"; return 0
     fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no; RO_INSTALL=1
-    CT_WROTE=no; BT_PENDING=no
+    CT_WROTE=no; BT_CHANGED=no
     # to_original below sets p1; this keeps what the car had when INSTALL was pressed. Mixed is
     # files in place and running: treated as on (review 2026-12-09 round 2 F3), so an AA TOUCH
     # add still turns CMU TUNE off first and a failure puts it back.

@@ -2772,6 +2772,15 @@ opt_reinstall_fails; rm -f "$F/reb.hook" "$F/setting.cuton"
 checkv 'opt-ins: interrupted opt-in and failed compensation: AA DR failure restores 5000' \
     '[ ! -e "$F/setting.failoff" ] && grep -q "stock value is not confirmed" "$LOG_U" && stopped_at "AA DR" && opts_are off off && ! bt_rec && pin_ok' "$bt_seen"
 rm -f "$F/setting.failoff"
+# A persistent refusal must not bring down an otherwise unchanged installation.
+for applied in interrupted confirmed; do
+    opt_start off off; optins off on; : > "$F/setting.failoff"
+    [ "$applied" = confirmed ] || : > "$F/setting.cuton"
+    rm -f "$F/setting.calls"; opt_reinstall_fails
+    rm -f "$F/setting.failoff" "$F/setting.cuton"
+    checkv "opt-ins: $applied Bluetooth enable, restore refused: keep CMU TUNE and report the change" \
+        'stopped_at "AA DR" && opts_are off on && bt_rec && pin_ok && prof_on && [ "$(cat "$PRB")" = 0 ] && grep -q "Changed: CMU TUNE" "$DLOG" && ! grep -q "use FIX" "$DLOG" && grep -qx off "$F/setting.calls"' "$bt_seen"
+done
 opt_start off off; CMUTUNE_OPT_BACK='camwarn=off btfast=mixed ' sh "$U/cmutune/menu" 3 >/dev/null 2>&1
 check 'opt-ins: a state still unknown is never put back as on' 'opts_are off off'
 # An opt-out that did not work is no finished install: told, not restarted, and REINSTALL tries it again

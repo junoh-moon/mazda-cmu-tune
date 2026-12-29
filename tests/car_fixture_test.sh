@@ -1418,17 +1418,14 @@ checkv 'btfast: 2000 without a record, then the reapply fails: kept and recorded
 o=$(menu 3); echo 5000 > "$F/setting"; st0=$(bt); reapply_fails
 checkv 'btfast: mixed with 5000 (cut restore), then on fails: stock value confirmed, no record' '[ "$st0" = mixed ] && [ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$btrec" ] && [ ! -e "$B/btfast-set" ] && [ "$(grep -cx off "$F/setting.calls")" = 1 ] && echo "$o" | grep -q "the stock value is in place"' btshow
 # a tool that ends after its write: 5000 has become 2000, not confirmed
-cp "$PKG/btfast-set" "$F.bttool"
-awk '{print} /setting" \] \|\| exit 1$/ && !d {d=1; print "[ \"$1:$(cat \"$F/setting\")\" != on:5000 ] || { echo 2000 > \"$F/setting\"; exit 1; }"}' "$F.bttool" > "$PKG/btfast-set"
-m5 "$PKG/btfast-set" > "$PKG/btfast-set.md5"
+: > "$F/setting.cuton"
 rm -f "$F/setting.calls"; o=$(menu 3)
-checkv 'btfast: on from 5000 ends after its write: back to 5000, no record' '! cmp -s "$F.bttool" "$PKG/btfast-set" && [ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$btrec" ] && [ "$(grep -cx off "$F/setting.calls")" = 1 ] && echo "$o" | grep -q "the stock value is in place"' btshow
+checkv 'btfast: on from 5000 ends after its write: back to 5000, no record' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$btrec" ] && [ "$(grep -cx off "$F/setting.calls")" = 1 ] && echo "$o" | grep -q "the stock value is in place"' btshow
 : > "$F/setting.failoff"; rm -f "$F/setting.calls"; o=$(menu 3); rm -f "$F/setting.failoff"
 checkv 'btfast: the same and going back fails too: said so, the record stays for a later restore' '[ "$(val)" = 2000 ] && [ -e "$btrec" ] && [ -x "$B/btfast-set" ] && echo "$o" | grep -q "the stock value is not confirmed"' btshow
 o=$(menu 4)
 checkv 'btfast: that later restore works' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$btrec" ]' btshow
-cat "$F.bttool" > "$PKG/btfast-set"; m5 "$PKG/btfast-set" > "$PKG/btfast-set.md5"
-rm -f "$F.btrec" "$F.bttool"; o=$(menu 3)
+rm -f "$F.btrec" "$F/setting.cuton"; o=$(menu 3)
 # the installed tool with its right bytes but no execute permission
 chmod 0644 "$B/btfast-set"; rm -f "$F/setting.calls"; o=$(bt)
 check 'btfast: tool not executable on the car: status mixed, not repaired by a status read' '[ "$o" = mixed ] && [ ! -x "$B/btfast-set" ] && [ ! -e "$F/setting.calls" ]'

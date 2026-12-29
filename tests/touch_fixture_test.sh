@@ -2755,7 +2755,7 @@ checkv 'opt-ins: the settings service recovers during the press: 2000 kept after
 # that cannot be read is no write, and CMU TUNE stays on (marker off: the opt-out was refused before)
 for m in on off; do
     opt_start off on; optins off $m; [ "$m" = on ] || : > "$F/setting.failoff"
-    echo "grep -q 'Installing 2 of' '$DLOG' && [ -f '$F/setting' ] && mv '$F/setting' '$F/setting.away'" > "$F/reb.hook"
+    echo "grep -q '^== menu 3 exit=0' '$LOG_U' && ! grep -q '^install: stopped' '$LOG_U' && [ -f '$F/setting' ] && mv '$F/setting' '$F/setting.away'" > "$F/reb.hook"
     opt_reinstall_fails; rm -f "$F/reb.hook" "$F/setting.failoff"
     checkv "opt-ins: Bluetooth unreadable when AA DR fails, nothing written, marker $m: CMU TUNE stays on" \
         '[ -f "$F/setting.away" ] && stopped_at "AA DR" && pin_ok && bt_rec && [ "$(cat "$PRB")" = 0 ] && ! grep -q "use FIX\|did not" "$DLOG"' 'cat "$PRB"; tails "$DLOG" "$LOG_U"'
@@ -2765,6 +2765,13 @@ done
 opt_start off on; optins off off; : > "$F/setting.cut"; opt_reinstall_fails; rm -f "$F/setting.cut"
 checkv 'opt-ins: AA DR fails after an opt-out cut before its flush: 2000 again, nothing changed' \
     'grep -q "^WARN: btfast not all original (mixed)" "$LOG_U" && stopped_at "AA DR" && opts_are off on && bt_rec && grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
+# The reverse transition: the first compensation fails too, but the service recovers before rollback.
+opt_start off off; optins off on; : > "$F/setting.cuton"; : > "$F/setting.failoff"
+echo "grep -q '^== menu 3 exit=0' '$LOG_U' && ! grep -q '^install: stopped' '$LOG_U' && rm -f '$F/setting.failoff'" > "$F/reb.hook"
+opt_reinstall_fails; rm -f "$F/reb.hook" "$F/setting.cuton"
+checkv 'opt-ins: interrupted opt-in and failed compensation: AA DR failure restores 5000' \
+    '[ ! -e "$F/setting.failoff" ] && grep -q "stock value is not confirmed" "$LOG_U" && stopped_at "AA DR" && opts_are off off && ! bt_rec && pin_ok' "$bt_seen"
+rm -f "$F/setting.failoff"
 opt_start off off; CMUTUNE_OPT_BACK='camwarn=off btfast=mixed ' sh "$U/cmutune/menu" 3 >/dev/null 2>&1
 check 'opt-ins: a state still unknown is never put back as on' 'opts_are off off'
 # An opt-out that did not work is no finished install: told, not restarted, and REINSTALL tries it again
@@ -2779,6 +2786,22 @@ checkv 'opt-ins: camera opt-out with a damaged backup: told, not restarted' \
     'stopped_at "CMU TUNE" && opts_are on off && grep -q "Why: camera warning still hidden" "$DLOG" && ! grep -q "Done\. Restarting" "$DLOG"' "$opt_seen"
 reset; touch_run 0 2 1 1
 checkv 'opt-ins: REINSTALL again shows the camera warning, restarted' 'opts_are off off && restarted' "$opt_seen"
+reset
+# AA TOUCH needs a temporary removal. Block just the first sm.conf backup on reapply.
+optins on off; ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf")
+mv "$U/cmutune/menu" "$U/cmutune/menu.real"
+cat > "$U/cmutune/menu" <<EOF
+if [ "\$1" = 3 ] && mkdir "$F/first-reapply" 2>/dev/null; then
+    tmp="$BK/jci__sm__sm.conf.orig.tmp"
+    mkdir -p "\$tmp"
+    sh "$U/cmutune/menu.real" "\$@"; rc=\$?
+    rm -rf "\$tmp"; exit \$rc
+fi
+exec sh "$U/cmutune/menu.real" "\$@"
+EOF
+touch_run 1 0; mv "$U/cmutune/menu.real" "$U/cmutune/menu"
+checkv 'opt-ins: first backup fails after AA TOUCH: temporary removal undone' \
+    'grep -q "backup failed: /jci/sm/sm.conf" "$LOG_U" && ! restarted && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && sm_is "$CT_STOCK" && prof_on && opts_are on off && pin_ok' "$opt_seen"
 reset
 # Exercise both a transient refusal and one lasting through rollback.
 for refusal in transient persistent; do

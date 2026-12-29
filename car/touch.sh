@@ -653,10 +653,11 @@ step_fail() {
     log_line "install: stopped at $1 ($2)"
     mixed=no
     if [ "$1" != DRIVE_TOUCH ] && [ -z "${3:-}" ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
-        # a Bluetooth opt-out cut before its flush is a write without an "off: " line: on at the press and
-        # stock now. A value that cannot be read is no write.
-        case "$CT_RAN:${CT_WROTE:-yes}: $OPT_START" in yes:no:*" btfast=on "*)
-            [ "$(setting_ask get)" != stock ] || CT_WROTE=yes;;
+        # An interrupted change has no success line. Count only a verified
+        # transition, never a failed read or an already-enabled setting.
+        case "$CT_RAN:$CT_WROTE: $OPT_START" in
+            yes:no:*" btfast=on "*) [ "$(setting_ask get)" != stock ] || CT_WROTE=yes;;
+            yes:no:*) if [ "$BT_PENDING" = yes ] && [ "$(setting_ask get)" = ours ]; then CT_WROTE=yes; fi;;
         esac
         # back toward the start only if phase 1 wrote something this run (CT_WROTE, review
         # 2026-12-09 round 2 F3); a step that failed without writing leaves the car as it was
@@ -705,7 +706,7 @@ step_fail() {
 # restores only what changed (review 2026-12-09 round 2 F3). CT_OPTOUT: the opt-in item the menu
 # should have turned off and could not (its WARN lines), as the failure screen says it.
 ct_apply() {
-    CT_WROTE=no; CT_OPTOUT=
+    CT_OPTOUT=
     prof_was=$(field "$(state 'profiler  :')")
     if [ "$prof_was" != on ] && ! { run_menu 1 && menu_said 'Profiler on'; }; then
         [ "$(field "$(state 'profiler  :')")" = off ] || run_menu 2 || :
@@ -717,6 +718,7 @@ ct_apply() {
     export CMUTUNE_RADIO_REARM
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
     grep -q -e '^on : ' -e '^off: ' "$OUT" && CT_WROTE=yes
+    grep -q '^FAIL: btfast: not turned on and the stock value is not confirmed' "$OUT" && BT_PENDING=yes
     ! grep -q '^WARN: btfast not all original (\(on\|mixed\))' "$OUT" || CT_OPTOUT='Bluetooth option not turned off'
     ! grep -q '^WARN: camwarn could not restore' "$OUT" || CT_OPTOUT='camera warning still hidden'
     unset CMUTUNE_RADIO_REARM
@@ -810,6 +812,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         note "Nothing to install.\nEverything is up to date.\nNothing was changed.$CT_RADIO_NOTE"; return 0
     fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no; RO_INSTALL=1
+    CT_WROTE=no; BT_PENDING=no
     # to_original below sets p1; this keeps what the car had when INSTALL was pressed. Mixed is
     # files in place and running: treated as on (review 2026-12-09 round 2 F3), so an AA TOUCH
     # add still turns CMU TUNE off first and a failure puts it back.
@@ -839,7 +842,8 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         step_begin AA_TOUCH
         # (plan added it only after aatouch.sh check passed; its install checks again under the lock)
         if [ "$ct_was" = on ]; then   # CMU TUNE refuses sm files another tool changed: off first
-            CT_RAN=yes; to_original noalign "$ct_off_choice" >/dev/null
+            # Keep this removal in the transaction even if ct_apply fails before its first write.
+            CT_RAN=yes; CT_WROTE=yes; to_original noalign "$ct_off_choice" >/dev/null
             [ "$p1" = off ] || { step_fail AA_TOUCH 'CMU TUNE not off'; return 0; }   # p1: to_original's
         fi
         sh "$HERE/aatouch.sh" install > "$OUT" 2>&1; log_block 'aatouch install' "$OUT"

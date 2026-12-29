@@ -646,7 +646,8 @@ compare_to_start() {
 step_fail() {
     log_line "install: stopped at $1 ($2)"
     mixed=no
-    if [ "$1" != DRIVE_TOUCH ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
+    # (after an opt-out that did not work the originals cannot all come back: the finished steps stay)
+    if [ "$1" != DRIVE_TOUCH ] && [ -z "$CT_OPTOUT" ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
         # an opt-in item only taken back (no marker on this stick) is a write too
         if [ "$CT_RAN" = yes ] && [ "${CT_WROTE:-yes}" = no ]; then
             state 'phase1    :' >/dev/null; [ "$(opt_ins)" = "$OPT_START" ] || CT_WROTE=yes
@@ -679,6 +680,7 @@ step_fail() {
     # five lines at most: the notes that fit below, the most urgent first
     fl=$(printf '%s' "$what" | awk '{n += gsub(/\\n/, "")} END {print n + 1}'); fl=$((fl + 2))   # lines so far
     for n in "$([ "$mixed" = no ] || echo 'CMU TUNE files mixed: use FIX.')" "$DR_NOTE" \
+             "${CT_OPTOUT:+Try TOOLS, REINSTALL again.}" \
              "$([ "${DR_EXPORTED:-no}" != yes ] || ! mx5dr_installed || { if [ "${DR_FIN:-}" = 0 ]; then echo 'AA DR paused until a restart.'; else echo 'AA DR pause not confirmed.'; fi; })"; do
         [ -n "$n" ] && [ "$fl" -lt 5 ] || continue
         what="$what\n$n"; fl=$((fl + 1))
@@ -691,9 +693,10 @@ step_fail() {
 
 # CMU TUNE phase 1 (and the profiler that guards its first boot) on, as INSTALL always did.
 # Sets CT_WROTE=yes when any menu run said a file was written ("on : "), so a later failure
-# restores only what changed (review 2026-12-09 round 2 F3).
+# restores only what changed (review 2026-12-09 round 2 F3). CT_OPTOUT: the opt-in item the menu
+# should have turned off and could not (its WARN lines), as the failure screen says it.
 ct_apply() {
-    CT_WROTE=no
+    CT_WROTE=no; CT_OPTOUT=
     prof_was=$(field "$(state 'profiler  :')")
     if [ "$prof_was" != on ] && ! { run_menu 1 && menu_said 'Profiler on'; }; then
         [ "$(field "$(state 'profiler  :')")" = off ] || run_menu 2 || :
@@ -705,6 +708,8 @@ ct_apply() {
     export CMUTUNE_RADIO_REARM
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
     grep -q '^on : ' "$OUT" && CT_WROTE=yes
+    ! grep -q '^WARN: btfast not all original (\(on\|mixed\))' "$OUT" || CT_OPTOUT='Bluetooth option not turned off'
+    ! grep -q '^WARN: camwarn could not restore' "$OUT" || CT_OPTOUT='camera warning still hidden'
     unset CMUTUNE_RADIO_REARM
     CT_REARM_PINS=$(sed -n 's/^radio-rearm //p' "$OUT")
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
@@ -767,7 +772,7 @@ dr_apply() {
 aa_ok() { note_ro; menu_said "$1"; }   # the AA TOUCH script's last run ($OUT) finished
 
 do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
-    CT_RADIO_NOTE=; CT_REARM_PINS=
+    CT_RADIO_NOTE=; CT_REARM_PINS=; CT_OPTOUT=
     # at once on the press: the checks below take 10-20 s at boot (nothing changes before the plan)
     show_progress 'Checking the car before\ninstalling...'
     ! waa_hold || return 0   # these steps can restart the CMU (TouchTune's own restart too)
@@ -791,6 +796,11 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     ct_off_choice=4
     if [ "$ct_was" = on ] || [ -d "$RADIO_SAVED" ] || [ -d "$RADIO" ]; then
         ct_off_choice=touch-phase1-off
+    fi
+    # btfast mixed because its tool is gone from the car: the stick's tool there, and one new reading,
+    # so that a failed install knows the value to go back to
+    if [ "$(state 'btfast    :')" = mixed ] && ! setting_pinned "$BASE" && (setting_store) >/dev/null 2>&1; then
+        ST_KEEP=no; state 'btfast    :' >/dev/null; ST_KEEP=yes
     fi
     snap > "$OUT.snap0"; OPT_START=$(opt_ins); ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
     # REINSTALL of an AA DR that is not running normally: its logs first, before anything changes
@@ -848,6 +858,8 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         log_block 'radio: clearing the request' "$OUT"
         step_fail CMU_TUNE 'Wi-Fi cleanup failed'; return 0
     fi
+    # before TouchTune, which restarts the unit itself: an opt-out that did not work is not "Done"
+    if [ -n "$CT_OPTOUT" ]; then step_fail CMU_TUNE "$CT_OPTOUT"; return 0; fi
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
         log_line 'drivetouch: TouchTune starts; when done it restarts the unit itself'; sync
@@ -1297,11 +1309,11 @@ do_tools() {   # return 1 = BACK to More
     return 0
 }
 
+# An optional item is not original, in the last reading of state (both callers have just made one:
+# a reading per item asked a silent settings service again each time)
 optional_left_screen() {
-    for k in 'menus     :' 'cache     :' 'meters    :' 'xmvoice   :' 'noradio   :' 'cpidle    :' 'camwarn   :' 'logquiet  :' 'usbquiet  :' 'uiprobe   :' 'aafade    :' 'radio     :' 'btfast    :'; do
-        case "$(state "$k")" in on|mixed) return 0;; esac
-    done
-    return 1
+    awk '/^(menus|cache|meters|xmvoice|noradio|cpidle|camwarn|logquiet|usbquiet|uiprobe|aafade|radio|btfast) *:/ && $3 ~ /^(on|mixed)$/ {f = 1}
+        END {exit !f}' "$OUT.st"
 }
 
 # CMUTUNE-RESTORE (an empty file at the USB root): back to the original files with no dialog,

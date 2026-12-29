@@ -2772,6 +2772,31 @@ opt_reinstall_fails; rm -f "$F/reb.hook" "$F/setting.cuton"
 checkv 'opt-ins: interrupted opt-in and failed compensation: AA DR failure restores 5000' \
     '[ ! -e "$F/setting.failoff" ] && grep -q "stock value is not confirmed" "$LOG_U" && stopped_at "AA DR" && opts_are off off && ! bt_rec && pin_ok' "$bt_seen"
 rm -f "$F/setting.failoff"
+# A successful write must be undone even when the next read fails once.
+opt_start off off; optins off on; rm -f "$F/setting.calls"
+echo "grep -q '^== menu 3 exit=0' '$LOG_U' && ! grep -q '^install: stopped' '$LOG_U' && touch '$F/refuse_next_read' '$F/read_armed'" > "$F/reb.hook"
+opt_reinstall_fails; rm -f "$F/reb.hook" "$F/refuse_next_read"
+checkv 'opt-ins: one missed read after confirmed enable still restores stock' \
+    '[ -f "$F/read_armed" ] && stopped_at "AA DR" && grep -qx off "$F/setting.calls" && opts_are off off && ! bt_rec && pin_ok' "$bt_seen"
+# Losing the USB manifest during AA DR must never send a setting through the file editor.
+opt_start off on; optins off off
+cat > "$F/btmount" <<'EOF'
+#!/bin/sh
+echo "$2" >> "$CMUTUNE_ROOT/btmount.log"
+echo "/dev/ffx01p1 / relfs ${2#remount,} 0 0" > "$CMUTUNE_ROOT/proc/mounts"
+EOF
+chmod +x "$F/btmount"; mkdir -p "$F/proc"
+cat > "$F/reb.hook" <<EOF
+if grep -q '^== menu 3 exit=0' '$LOG_U' && [ -f '$U/cmutune/manifest.txt' ]; then
+    mv '$U/cmutune/manifest.txt' '$F/manifest.away'
+    echo '/dev/ffx01p1 / relfs ro 0 0' > '$F/proc/mounts'
+    : > '$F/btmount.log'
+fi
+EOF
+CMUTUNE_MOUNT="$F/btmount" opt_reinstall_fails; rm -f "$F/reb.hook"
+checkv 'opt-ins: USB manifest lost after opt-out, rollback never remounts root' \
+    '[ -f "$F/manifest.away" ] && [ ! -s "$F/btmount.log" ] && grep -q " relfs ro " "$F/proc/mounts" && ! restarted' 'cat "$F/btmount.log" "$F/proc/mounts"'
+mv "$F/manifest.away" "$U/cmutune/manifest.txt"; rm -f "$F/proc/mounts" "$F/btmount" "$F/btmount.log"
 # A persistent refusal must not bring down an otherwise unchanged installation.
 for applied in interrupted confirmed; do
     opt_start off off; optins off on; : > "$F/setting.failoff"

@@ -645,6 +645,18 @@ compare_to_start() {
         "$OUT.snap0" "$OUT.snap1")
 }
 
+# A missing USB manifest must never turn a setting into a file operation.
+# Read the key once and call only the settings client, which never remounts /.
+restore_bt() {
+    bt_key=com/jci/blm/bca/incomingConnTimeout
+    [ "$(manifest_lines btfast)" = "btfast $bt_key setting 5000:2000" ] ||
+        { err 'cannot verify the Bluetooth setting on the USB'; return 1; }
+    case "$1" in
+        on) setting_precheck_on "$bt_key" && setting_on btfast "$bt_key" 5000:2000;;
+        off) setting_off "$bt_key";;
+    esac
+}
+
 # Any step that fails: back toward the start (CMU TUNE off, AA TOUCH out if this run added it,
 # CMU TUNE on again if it was, AA DR registered for the files then in place), then one screen that
 # says what differs from the start, taken from the car itself. $1 = step, $2 = why. No restart follows.
@@ -659,12 +671,12 @@ step_fail() {
         case "$CT_RAN:$CT_WROTE: $OPT_START" in
             yes:no:*" btfast=on "*)
                 if [ "$BT_CHANGED" = yes ] || [ "$(setting_ask get)" = stock ]; then
-                    (item_on btfast) > "$OUT" 2>&1
+                    (restore_bt on) > "$OUT" 2>&1
                     log_block 'restore btfast on' "$OUT"
                 fi;;
             yes:no:*)
-                if [ "$BT_CHANGED" = yes ] && [ "$(setting_ask get)" = ours ]; then
-                    (item_off btfast) > "$OUT" 2>&1
+                if [ "$BT_CHANGED" = yes ] || { [ "$BT_CHANGED" = pending ] && [ "$(setting_ask get)" = ours ]; }; then
+                    (restore_bt off) > "$OUT" 2>&1
                     log_block 'restore btfast off' "$OUT"
                 fi;;
         esac
@@ -728,7 +740,8 @@ ct_apply() {
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
     # File and console writes require full rollback; setting keys are separate.
     grep -qE '^(on : |off: )(/|syslog )' "$OUT" && CT_WROTE=yes
-    grep -qE '^(on : |off: )com/jci/|^FAIL: btfast: not turned on and the stock value is not confirmed' "$OUT" && BT_CHANGED=yes
+    grep -q '^FAIL: btfast: not turned on and the stock value is not confirmed' "$OUT" && BT_CHANGED=pending
+    grep -qE '^(on : |off: )com/jci/' "$OUT" && BT_CHANGED=yes
     ! grep -q '^WARN: btfast not all original (\(on\|mixed\))' "$OUT" || CT_OPTOUT='Bluetooth option not turned off'
     ! grep -q '^WARN: camwarn could not restore' "$OUT" || CT_OPTOUT='camera warning still hidden'
     unset CMUTUNE_RADIO_REARM

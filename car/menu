@@ -132,7 +132,7 @@ opted_in() {   # item marker
 optional_on() {
     for it in $OPTIONAL; do
         if [ "$it" = btfast ] && ! opted_in btfast CMUTUNE-BTFAST; then
-            [ "$(item_state btfast)" = foreign ] || item_off btfast > /dev/null ||
+            [ "$(item_state btfast)" = foreign ] || item_off btfast ||   # (its "off: " line tells touch.sh of a write)
                 echo "WARN: btfast not all original ($(item_state btfast))"
             continue
         fi
@@ -141,7 +141,7 @@ optional_on() {
         if [ "$it" = camwarn ] && ! opted_in camwarn CMUTUNE-HIDE-CAMERA-WARNING; then
             # Even "off" can be our exact patch after an older REMOVE lost its record.
             # item_off runs bin_adopt before restoring the verified original.
-            [ "$ms" = foreign ] || item_off camwarn >/dev/null ||
+            [ "$ms" = foreign ] || item_off camwarn ||
                 echo 'WARN: camwarn could not restore the camera warning'
             continue
         fi

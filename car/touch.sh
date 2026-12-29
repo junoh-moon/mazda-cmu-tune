@@ -653,10 +653,11 @@ step_fail() {
     log_line "install: stopped at $1 ($2)"
     mixed=no
     if [ "$1" != DRIVE_TOUCH ] && [ -z "${3:-}" ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
-        # an opt-in item only taken back (no marker on this stick) is a write too
-        if [ "$CT_RAN" = yes ] && [ "${CT_WROTE:-yes}" = no ]; then
-            state 'phase1    :' >/dev/null; [ "$(opt_ins)" = "$OPT_START" ] || CT_WROTE=yes
-        fi
+        # a Bluetooth opt-out cut before its flush is a write without an "off: " line: on at the press and
+        # stock now. A value that cannot be read is no write.
+        case "$CT_RAN:${CT_WROTE:-yes}: $OPT_START" in yes:no:*" btfast=on "*)
+            [ "$(setting_ask get)" != stock ] || CT_WROTE=yes;;
+        esac
         # back toward the start only if phase 1 wrote something this run (CT_WROTE, review
         # 2026-12-09 round 2 F3); a step that failed without writing leaves the car as it was
         if { [ "$CT_RAN" = yes ] || [ "$ct_was" = on ]; } && [ "${CT_WROTE:-yes}" != no ]; then
@@ -699,7 +700,8 @@ step_fail() {
 }
 
 # CMU TUNE phase 1 (and the profiler that guards its first boot) on, as INSTALL always did.
-# Sets CT_WROTE=yes when any menu run said a file was written ("on : "), so a later failure
+# Sets CT_WROTE=yes when any menu run said a file was written ("on : ", or "off: " for an opt-in item
+# taken back), so a later failure
 # restores only what changed (review 2026-12-09 round 2 F3). CT_OPTOUT: the opt-in item the menu
 # should have turned off and could not (its WARN lines), as the failure screen says it.
 ct_apply() {
@@ -714,7 +716,7 @@ ct_apply() {
     CMUTUNE_RADIO_REARM=0; [ "${1:-}" != reinstall ] || CMUTUNE_RADIO_REARM=1
     export CMUTUNE_RADIO_REARM
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
-    grep -q '^on : ' "$OUT" && CT_WROTE=yes
+    grep -q -e '^on : ' -e '^off: ' "$OUT" && CT_WROTE=yes
     ! grep -q '^WARN: btfast not all original (\(on\|mixed\))' "$OUT" || CT_OPTOUT='Bluetooth option not turned off'
     ! grep -q '^WARN: camwarn could not restore' "$OUT" || CT_OPTOUT='camera warning still hidden'
     unset CMUTUNE_RADIO_REARM

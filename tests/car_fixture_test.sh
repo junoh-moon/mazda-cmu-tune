@@ -1406,7 +1406,29 @@ check 'btfast: reinstall keeps it on' '[ "$(val)" = 2000 ] && [ "$(bt)" = on ]'
 btrec=$(ls "$B"/applied/*incomingConnTimeout*); cp "$btrec" "$F.btrec"
 : > "$F/setting.failon"; rm -f "$F/setting.calls"; o=$(menu 3); rm -f "$F/setting.failon"
 checkv 'btfast: a reinstall whose reapply fails keeps the setting and its record, and says so' '[ "$(val)" = 2000 ] && [ "$(bt)" = on ] && cmp -s "$btrec" "$F.btrec" && [ -x "$B/btfast-set" ] && ! grep -qx off "$F/setting.calls" && echo "$o" | grep -q "WARN: btfast left as it was (on)" && echo "$o" | grep -q "^Phase 1 on"' 'val; bt; cat "$F/setting.calls"; echo "$o" | grep -i -E "btfast|incomingConn|FAIL"'
-rm -f "$F.btrec"; o=$(menu 3)
+# the same failure when the state did not read "on" before: the menu must not undo what setting_on decided
+reapply_fails() { : > "$F/setting.failon"; rm -f "$F/setting.calls"; o=$(menu 3); rm -f "$F/setting.failon"; }
+btshow() { val; bt; ls "$B/applied" | grep incomingConn; sort "$F/setting.calls" | uniq -c; echo "$o" | grep -i -E "btfast|incomingConn|FAIL"; }
+kept() { [ "$(val)" = 2000 ] && [ "$(bt)" = on ] && cmp -s "$btrec" "$F.btrec" && [ -x "$B/btfast-set" ] && ! grep -qx off "$F/setting.calls" && echo "$o" | grep -q "WARN: btfast left as it was (on)"; }
+chmod 0644 "$B/btfast-set"; st0=$(bt); reapply_fails
+checkv 'btfast: mixed (tool not executable), then the reapply fails: tool repaired, setting and record kept' '[ "$st0" = mixed ] && kept' btshow
+o=$(menu 3); rm -f "$btrec"; st0=$(bt); reapply_fails
+checkv 'btfast: 2000 without a record, then the reapply fails: kept and recorded' '[ "$st0" = off ] && kept' btshow
+# from the stock value setting_on itself goes back, once, also when a cut restore left the record
+o=$(menu 3); echo 5000 > "$F/setting"; st0=$(bt); reapply_fails
+checkv 'btfast: mixed with 5000 (cut restore), then on fails: stock value confirmed, no record' '[ "$st0" = mixed ] && [ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$btrec" ] && [ ! -e "$B/btfast-set" ] && [ "$(grep -cx off "$F/setting.calls")" = 1 ] && echo "$o" | grep -q "the stock value is in place"' btshow
+# a tool that ends after its write: 5000 has become 2000, not confirmed
+cp "$PKG/btfast-set" "$F.bttool"
+awk '{print} /setting" \] \|\| exit 1$/ && !d {d=1; print "[ \"$1:$(cat \"$F/setting\")\" != on:5000 ] || { echo 2000 > \"$F/setting\"; exit 1; }"}' "$F.bttool" > "$PKG/btfast-set"
+m5 "$PKG/btfast-set" > "$PKG/btfast-set.md5"
+rm -f "$F/setting.calls"; o=$(menu 3)
+checkv 'btfast: on from 5000 ends after its write: back to 5000, no record' '! cmp -s "$F.bttool" "$PKG/btfast-set" && [ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$btrec" ] && [ "$(grep -cx off "$F/setting.calls")" = 1 ] && echo "$o" | grep -q "the stock value is in place"' btshow
+: > "$F/setting.failoff"; rm -f "$F/setting.calls"; o=$(menu 3); rm -f "$F/setting.failoff"
+checkv 'btfast: the same and going back fails too: said so, the record stays for a later restore' '[ "$(val)" = 2000 ] && [ -e "$btrec" ] && [ -x "$B/btfast-set" ] && echo "$o" | grep -q "the stock value is not confirmed"' btshow
+o=$(menu 4)
+checkv 'btfast: that later restore works' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$btrec" ]' btshow
+cat "$F.bttool" > "$PKG/btfast-set"; m5 "$PKG/btfast-set" > "$PKG/btfast-set.md5"
+rm -f "$F.btrec" "$F.bttool"; o=$(menu 3)
 # the installed tool with its right bytes but no execute permission
 chmod 0644 "$B/btfast-set"; rm -f "$F/setting.calls"; o=$(bt)
 check 'btfast: tool not executable on the car: status mixed, not repaired by a status read' '[ "$o" = mixed ] && [ ! -x "$B/btfast-set" ] && [ ! -e "$F/setting.calls" ]'

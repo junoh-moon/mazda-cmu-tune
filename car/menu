@@ -148,7 +148,8 @@ optional_on() {
         case "$ms" in
             # on: updates; mixed: finishes a change a power cut interrupted (xmvoice has two files)
             on|off|mixed) if item_precheck "$it" on && item_on "$it"; then continue; fi
-                 [ "$ms" = on ] || [ "$(item_state "$it")" = off ] || item_off "$it"
+                 # btfast: setting_on (lib.sh) went back itself where that is right, and kept a value that was ours
+                 [ "$ms" = on ] || [ "$it" = btfast ] || [ "$(item_state "$it")" = off ] || item_off "$it"
                  echo "WARN: $it left as it was ($(item_state "$it"))";;
             *) echo "WARN: $it skipped ($ms)";;
         esac

@@ -29,7 +29,7 @@ mkdir "$T/uri=server:"; : > "$T/uri=server:/other"; tail -f "$T/uri=server://oth
 w=; trap 'kill "$decoy" $w 2>/dev/null; stop KILL; rm -rf "$T"' EXIT
 trap 'exit 1' HUP INT TERM
 # The shared stock root (PRoot puts bind placeholders of mode 0 there and removes them when it ends)
-root_list() { find "$RF" \( -type d -printf '%P d %m\n' -o -printf '%P %y %m %s %l\n' \) 2>&1 | sort; }
+root_list() { find "$RF" -maxdepth 64 \( -type d -printf '%P d %m\n' -o -printf '%P %y %m %s %l\n' \) 2>&1 | sort; }
 root_list > "$T/root.before"
 mkdir -p "$T/data" "$T/dp/cmu-tune" "$T/tmp" "$T/cfg" "$T/usb"
 cp -r "$RF/jci/settings/configurations/." "$T/cfg/"; cp "$RF/jci/settings/Configuration.xml" "$T/"; chmod -R u+w "$T"
@@ -111,7 +111,7 @@ o=$(lib item_on btfast); rc=$?; VERI=$RF/jci/version.ini
 check 'another firmware: refused, unchanged' '[ "$rc" != 0 ] && echo "$o" | grep -q "firmware is not" && [ "$(peek)" = 5000 ] && [ ! -e "$REC" ]'
 check 'store file present, the stock root untouched' '[ -s "$STORE" ] && [ ! -e "$RF/data_persist/cmu-tune" ]'
 stop TERM; root_list > "$T/root.after"; o=$(diff "$T/root.before" "$T/root.after")
-check 'every PRoot has cleaned up: the stock root as before, all of it readable' '[ -z "$o" ] && [ -z "$(find "$RF" ! -type l ! -readable)" ]'
+check 'every PRoot has cleaned up: the stock root as before, all of it readable' '[ -z "$o" ] && [ -z "$(find "$RF" -maxdepth 64 ! -type l ! -readable)" ]'
 check 'a process of another run with the same argument was left alone' 'kill -0 "$decoy" 2>/dev/null'
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

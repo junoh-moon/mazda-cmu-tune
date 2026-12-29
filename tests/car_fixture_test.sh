@@ -1395,6 +1395,23 @@ o=$(menu 3)
 check 'btfast: the file turns it on' '[ "$(val)" = 2000 ] && echo "$o" | grep -q "^on : com/jci" && [ "$(bt)" = on ]'
 o=$(menu 3)
 check 'btfast: reinstall keeps it on' '[ "$(val)" = 2000 ] && [ "$(bt)" = on ]'
+btrec=$(ls "$B"/applied/*incomingConnTimeout*); cp "$btrec" "$F.btrec"
+: > "$F/setting.failon"; rm -f "$F/setting.calls"; o=$(menu 3); rm -f "$F/setting.failon"
+checkv 'btfast: a reinstall whose reapply fails keeps the setting and its record, and says so' '[ "$(val)" = 2000 ] && [ "$(bt)" = on ] && cmp -s "$btrec" "$F.btrec" && [ -x "$B/btfast-set" ] && ! grep -qx off "$F/setting.calls" && echo "$o" | grep -q "WARN: btfast left as it was (on)" && echo "$o" | grep -q "^Phase 1 on"' 'val; bt; cat "$F/setting.calls"; echo "$o" | grep -i -E "btfast|incomingConn|FAIL"'
+rm -f "$F.btrec"; o=$(menu 3)
+# the installed tool with its right bytes but no execute permission
+chmod 0644 "$B/btfast-set"; rm -f "$F/setting.calls"; o=$(bt)
+check 'btfast: tool not executable on the car: status mixed, not repaired by a status read' '[ "$o" = mixed ] && [ ! -x "$B/btfast-set" ] && [ ! -e "$F/setting.calls" ]'
+o=$( (flock -n 8 && "$SHELL_BIN" -c 'HERE=$1; . "$HERE/lib.sh"; setting_off com/jci/blm/bca/incomingConnTimeout' sh "$PKG") 8<> "$F/tmp/.mx5dr-mount.lock" 2>&1); rc=$?
+check 'btfast: tool not executable on the car: not repaired while another installer holds the lock' '[ "$rc" != 0 ] && echo "$o" | grep -q "another installer" && [ ! -x "$B/btfast-set" ]'
+o=$(menu 3)
+check 'btfast: tool not executable on the car: reinstall repairs it' '[ -x "$B/btfast-set" ] && [ "$(val)" = 2000 ] && [ "$(bt)" = on ]'
+chmod 0644 "$B/btfast-set"; o=$(menu 4)
+checkv 'btfast: tool not executable on the car: phase 1 off restores the stock value' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -e "$B/btfast-set" ]' 'val; bt; echo "$o" | grep -i -E "btfast|settings"'
+rm -f "$B"/logs/rollback-*.txt; o=$(menu 3); echo 2 > "$PROB"; chmod 0644 "$B/btfast-set"
+( CMUTUNE_SETTING_WAIT=1; export CMUTUNE_SETTING_WAIT; boot )
+checkv 'btfast: tool not executable on the car: the rollback repairs it without the stick' '[ "$(val)" = 5000 ] && [ "$(bt)" = off ] && [ ! -f "$PROB" ] && grep -q "^result=restored" "$B"/logs/rollback-*.txt' 'val; bt; grep -E "btfast|settings|^result" "$B"/logs/rollback-*.txt'
+rm -f "$B"/logs/rollback-*.txt; [ "$(bt)" = on ] || o=$(menu 3)
 # a status read only reads, whatever is left of the tool on the car and whatever the firmware
 blist() { find "$B" -printf '%p %y %m %s %T@\n' | sort; }
 cp -p "$F/jci/version.ini" "$F.ver"; sed 's/74.00.324/74.00.331/' "$F.ver" > "$F/jci/version.ini"

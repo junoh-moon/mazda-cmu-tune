@@ -2717,6 +2717,28 @@ opt_start off off; optins on on; dt_off; : > "$F/tt.fail"; touch_run 0 2 1 1 0
 checkv 'opt-ins: DRIVE TOUCH fails, the finished steps stay: the opt-ins now on are told' \
     'stopped_at "DRIVE TOUCH" && opts_are on on && grep -q "Changed: CMU TUNE" "$DLOG"' "$opt_seen"
 reset; dt_on
+# With the tool gone from the car the Bluetooth value reads mixed (not known). A failed install leaves
+# the value the service has, and never turns the option on for an unknown one.
+for v in 5000 2000; do
+    opt_start off on; rm -f "$CTB/btfast-set" "$CTB/btfast-set.md5"; echo $v > "$F/setting"; optins off off; opt_reinstall_fails
+    checkv "opt-ins: Bluetooth state unknown at the press, value $v: the same after a failed REINSTALL, nothing changed" \
+        'stopped_at "AA DR" && [ "$(cat "$F/setting")" = $v ] && grep -q "Nothing was changed" "$DLOG"' "$opt_seen"
+done
+opt_start off off; CMUTUNE_OPT_BACK='camwarn=off btfast=mixed ' sh "$U/cmutune/menu" 3 >/dev/null 2>&1
+check 'opt-ins: a state still unknown is never put back as on' 'opts_are off off'
+# An opt-out that did not work is no finished install: told, not restarted, and REINSTALL tries it again
+opt_start off on; optins off off; dt_off; mv "$F/setting" "$F/setting.away"; touch_run 0 2 1 1 0; mv "$F/setting.away" "$F/setting"
+checkv 'opt-ins: Bluetooth opt-out without the settings service: told, nothing torn down, TouchTune not started' \
+    'stopped_at "CMU TUNE" && ! tt_ran && pin_ok && grep -q "Why: Bluetooth option not turned off" "$DLOG" && grep -q "Try TOOLS, REINSTALL again" "$DLOG" && ! grep -q "Done\. Restarting" "$DLOG"' "$opt_seen"
+reset; dt_on; touch_run 0 2 1 1
+checkv 'opt-ins: REINSTALL again turns Bluetooth off, restarted' 'opts_are off off && restarted' "$opt_seen"
+opt_start on off; optins off off; cam_b=$BK/jci__nativegui__svcjcinativegui.so.orig; mv "$cam_b" "$F/cam.orig"; echo damaged > "$cam_b"
+touch_run 0 2 1 1 0; mv "$F/cam.orig" "$cam_b"
+checkv 'opt-ins: camera opt-out with a damaged backup: told, not restarted' \
+    'stopped_at "CMU TUNE" && opts_are on off && grep -q "Why: camera warning still hidden" "$DLOG" && ! grep -q "Done\. Restarting" "$DLOG"' "$opt_seen"
+reset; touch_run 0 2 1 1
+checkv 'opt-ins: REINSTALL again shows the camera warning, restarted' 'opts_are off off && restarted' "$opt_seen"
+reset
 optins on on; ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); optins off off; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
 checkv 'opt-ins: AA DR fails after AA TOUCH turned CMU TUNE off and on: as before, nothing changed' \
@@ -2725,6 +2747,8 @@ reset; optins off on; ct_off_car; touch_run 1; reset
 check 'opt-ins: installed with btfast for the next checks' 'sm_is "$P1_SM" && opts_are off on'
 mv "$F/setting" "$F/setting.away"; : > "$RT"; touch_run
 check 'restore, settings service silent: not done, no restart' 'sm_is "$ORIG_SM" && ! restarted && grep -q "^restore: result=1" "$LOG_U"'
+# one status page before, one after the original files, one for the comparison: each asks the silent service once
+checkv 'restore, settings service silent: every optional item read from one status page' '[ "$(status_runs)" -le 3 ]' 'echo "status pages: $(status_runs)"'
 mv "$F/setting.away" "$F/setting"; : > "$RT"; touch_run
 check 'restore again: btfast back to 5000 counts as a change, restarted' 'orig_all && [ "$(cat "$F/setting")" = 5000 ] && restarted'
 rm -f "$U/CMUTUNE-BTFAST"; mv "$F/bt.tool" "$U/cmutune/btfast-set"; mv "$F/bt.md5" "$U/cmutune/btfast-set.md5"

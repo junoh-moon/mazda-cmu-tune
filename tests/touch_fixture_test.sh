@@ -2751,6 +2751,20 @@ echo "grep -q 'Checking the car before' '$DLOG' && [ -f '$F/setting.away' ] && m
 opt_reinstall_fails; rm -f "$F/reb.hook"
 checkv 'opt-ins: the settings service recovers during the press: 2000 kept after a failed REINSTALL' \
     '[ ! -e "$F/setting.away" ] && stopped_at "AA DR" && opts_are off on && grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
+# The service stops answering when AA DR is looked at, after a CMU TUNE step that wrote nothing: a value
+# that cannot be read is no write, and CMU TUNE stays on (marker off: the opt-out was refused before)
+for m in on off; do
+    opt_start off on; optins off $m; [ "$m" = on ] || : > "$F/setting.failoff"
+    echo "grep -q 'Installing 2 of' '$DLOG' && [ -f '$F/setting' ] && mv '$F/setting' '$F/setting.away'" > "$F/reb.hook"
+    opt_reinstall_fails; rm -f "$F/reb.hook" "$F/setting.failoff"
+    checkv "opt-ins: Bluetooth unreadable when AA DR fails, nothing written, marker $m: CMU TUNE stays on" \
+        '[ -f "$F/setting.away" ] && stopped_at "AA DR" && pin_ok && bt_rec && [ "$(cat "$PRB")" = 0 ] && ! grep -q "use FIX\|did not" "$DLOG"' 'cat "$PRB"; tails "$DLOG" "$LOG_U"'
+    mv "$F/setting.away" "$F/setting"
+done
+# an opt-out cut before its flush did write: the value reads 5000 now and goes back to 2000
+opt_start off on; optins off off; : > "$F/setting.cut"; opt_reinstall_fails; rm -f "$F/setting.cut"
+checkv 'opt-ins: AA DR fails after an opt-out cut before its flush: 2000 again, nothing changed' \
+    'grep -q "^WARN: btfast not all original (mixed)" "$LOG_U" && stopped_at "AA DR" && opts_are off on && bt_rec && grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
 opt_start off off; CMUTUNE_OPT_BACK='camwarn=off btfast=mixed ' sh "$U/cmutune/menu" 3 >/dev/null 2>&1
 check 'opt-ins: a state still unknown is never put back as on' 'opts_are off off'
 # An opt-out that did not work is no finished install: told, not restarted, and REINSTALL tries it again

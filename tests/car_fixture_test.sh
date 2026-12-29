@@ -1370,6 +1370,14 @@ for p in jci/resources/TranLogo.ivf jci/resources/newLoopLogo.ivf; do
     checkv "${p##*/} changed after the install: files and its original stay" 'echo "$o" | grep -q "FAIL: uiprobe is foreign; nothing deleted" && [ -d "$B" ] && [ -f "$KV/$(echo "$p" | sed "s@/@__@g").orig" ]' "$vid_seen"
     cp -p "$ORIG/$p" "$F/$p"; o=$(menu 4 2 8)
 done
+# records lost, a reinstall that writes no new ones, then no confirmed start: the rollback runs from the
+# car's own copy, without the USB, and must still know both videos
+o=$(menu 1 3); rm -f "$KV"/*.rec "$B"/logs/rollback-*.txt; o=$(menu 3)
+check 'videos without records, REINSTALL: still ours' '[ -z "$(ls "$KV"/*.rec 2>/dev/null)" ] && videos_ours'
+mv "$PKG" "$F/usb.away"; boot; boot; boot; mv "$F/usb.away" "$PKG"
+checkv 'videos without records, automatic rollback without the USB: both original, finished' \
+    'same jci/resources/TranLogo.ivf && same jci/resources/newLoopLogo.ivf && [ ! -f "$PROB" ] && grep -q "^result=restored" "$B"/logs/rollback-*.txt' 'cat "$B"/logs/rollback-*.txt; ls -l "$KV"'
+rm -f "$B"/logs/rollback-*.txt
 rm -rf "$OLD" "$F.logo"; o=$(menu 1 3)
 # ---- item btfast (opt-in: the empty file CMUTUNE-BTFAST at the USB root). The tool here is a stand-in with the
 # packaged one's interface, whose "settings service" is the file $F/setting (absent: no answer);

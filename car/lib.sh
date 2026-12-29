@@ -846,9 +846,11 @@ radio_on() {
 # "foreign", but the selector would still be asked at every boot. So for radio, foreign is no reason to leave
 # anything of ours: the record goes (disarmed), then each file still ours is put back on its own; the other
 # tool's file stays as it is. radio_left means a script or the payload is still ours.
-radio_left() {
-    [ ! -e "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
-    manifest_lines radio > "$ROOT/tmp/cmutune.rl.$$"
+# The other optional items with several files (uiprobe, logquiet) are put back the same way: owned_left
+# means an edited file of the item is still ours, owned_off restores those files one by one.
+radio_left() { [ -e "$RADIO" ] || [ -L "$RADIO" ] || owned_left radio; }
+owned_left() {
+    manifest_lines "$1" > "$ROOT/tmp/cmutune.rl.$$"
     rl=1
     while read -r _ path kind recipe; do
         file_state_set "$path"; [ "$fs" != on ] || rl=0
@@ -856,9 +858,9 @@ radio_left() {
     rm -f "$ROOT/tmp/cmutune.rl.$$"
     return $rl
 }
-radio_owned_off() {
+owned_off() {
     ro_rc=0
-    manifest_lines radio > "$ROOT/tmp/cmutune.ro.$$"
+    manifest_lines "$1" > "$ROOT/tmp/cmutune.ro.$$"
     while read -r _ path kind recipe; do
         file_state_set "$path"; [ "$fs" = on ] || continue
         b=$(backup_name "$path")
@@ -870,13 +872,14 @@ radio_owned_off() {
     rm -f "$ROOT/tmp/cmutune.ro.$$"
     return $ro_rc
 }
-# The state an item's callers act on (menu optional_off/optional_left, boot.sh rollback): item_state, but radio
-# with a script or payload still ours reads "mixed" once the scripts alone say off or foreign.
+# The state an item's callers act on (menu optional_off/optional_left, boot.sh rollback): item_state, but a
+# foreign item with a file still ours reads "mixed", and so does radio while its payload is there.
 opt_state() {
     os_s=$(item_state "$1")
-    if [ "$1" = radio ]; then
-        case "$os_s" in off|foreign) if radio_left; then os_s=mixed; fi;; esac
-    fi
+    case "$1:$os_s" in
+        radio:off|radio:foreign) if radio_left; then os_s=mixed; fi;;
+        *:foreign) if owned_left "$1"; then os_s=mixed; fi;;
+    esac
     echo "$os_s"
 }
 radio_updates_mounted() {
@@ -1032,10 +1035,12 @@ item_off() {
     if [ "$1" = radio ]; then   # first, whatever else happens, under the shared lock: every later boot is stock
         lock_mounts; radio_disarm || return 1
         if [ "$(item_state radio)" = foreign ]; then
-            radio_owned_off; ro_status=$?
+            owned_off radio; ro_status=$?
             radio_clean || return 1
             return "$ro_status"
         fi
+    elif [ "$1" != phase1 ] && [ "$(item_state "$1")" = foreign ] && owned_left "$1"; then   # phase 1: all or nothing
+        owned_off "$1"; return
     fi
     item_precheck "$1" off || return 1
     set -- "$1" $(manifest_lines "$1" | awk '$3 == "setting" {print $2}')

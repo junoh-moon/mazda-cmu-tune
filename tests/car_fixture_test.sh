@@ -928,6 +928,39 @@ boot; boot; boot
 check 'radio foreign, rollback: start_wifi.sh stock again, the payload and search folder gone, the rollback finished, the other file kept' 'same jci/scripts/start_wifi.sh && [ ! -e "$RD" ] && [ ! -e "$F/lib/firmware/updates" ] && cmp -s "$CC" "$F.cc" && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt' 'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
 cp -p "$ORIG/jci/scripts/check-config.sh" "$CC"; rm -f "$F.cc" "$F"/data_persist/cmu-tune/logs/rollback-*.txt; o=$(menu 4)
 
+# One logo changed by another tool makes the whole uiprobe item read foreign. Its other files are
+# still ours: phase 1 off and the rollback put them back and leave only that logo as it is.
+UP='jci/gui/framework/js/GuiFramework.js jci/gui/common/transitions/js/Transitions.js jci/resources/TranLogo.ivf jci/resources/newLoopLogo.ivf'
+up_rest() { for p in $UP; do [ "$p" = "$1" ] || same "$p" || return 1; done; }   # all but $1 original
+for logo in jci/resources/TranLogo.ivf jci/resources/newLoopLogo.ivf; do
+    for how in off rollback; do
+        o=$(menu 3); echo 'another tool' >> "$F/$logo"; cp -p "$F/$logo" "$F.logo"
+        checkv "foreign ${logo##*/}, before $how: the status says ours is still there (mixed)" 'menu | grep -q "^uiprobe   : mixed"' 'menu'
+        if [ "$how" = off ]; then
+            o=$(menu 4)
+            checkv "foreign ${logo##*/}, phase 1 off: reported off, nothing pending" 'echo "$o" | grep -q "^Phase 1 off" && [ ! -f "$PROB" ]' 'echo "$o"'
+        else
+            boot; boot; boot
+            checkv "foreign ${logo##*/}, rollback: finished" '[ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt' 'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+        fi
+        checkv "foreign ${logo##*/}, $how: the other three uiprobe files original" 'up_rest "$logo"' 'for p in $UP; do same "$p" || echo "not original: $p"; done'
+        check "foreign ${logo##*/}, $how: that logo untouched, the item foreign" 'cmp -s "$F/$logo" "$F.logo" && menu | grep -q "^uiprobe   : foreign"'
+        cp -p "$ORIG/$logo" "$F/$logo"; rm -f "$F.logo" "$F"/data_persist/cmu-tune/logs/rollback-*.txt; o=$(menu 4)
+    done
+done
+# beside a foreign logo, a file of ours that cannot be put back (backup gone) keeps the rollback pending
+logo=jci/resources/TranLogo.ivf; GB=$F/data_persist/cmu-tune/backup/jci__gui__framework__js__GuiFramework.js.orig
+o=$(menu 3); echo 'another tool' >> "$F/$logo"; mv "$GB" "$F.gb"; boot; boot; boot
+checkv 'foreign logo and a backup gone: the rest restored, rollback pending' \
+    '[ -f "$PROB" ] && grep -q "^result=incomplete .*optional_left=uiprobe " "$F"/data_persist/cmu-tune/logs/rollback-*.txt && same jci/gui/common/transitions/js/Transitions.js && same jci/resources/newLoopLogo.ivf' 'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+mv "$F.gb" "$GB"; rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt; boot
+checkv 'foreign logo, the backup back: the next boot finishes it' 'up_rest "$logo" && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt' 'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+cp -p "$ORIG/$logo" "$F/$logo"; rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt; o=$(menu 4)
+# the same for logquiet's three files
+o=$(menu 3); echo '// another tool' >> "$F/jci/gui/framework/js/Log.js"; cp -p "$F/jci/gui/framework/js/Log.js" "$F.log"; o=$(menu 4)
+check 'foreign Log.js, phase 1 off: the other two logquiet files original, that file untouched' 'echo "$o" | grep -q "^Phase 1 off" && same etc/syslog-ng/rules/rules.xml && same jci/gui/common/js/logDefaults.js && cmp -s "$F/jci/gui/framework/js/Log.js" "$F.log"'
+cp -p "$ORIG/jci/gui/framework/js/Log.js" "$F/jci/gui/framework/js/Log.js"; rm -f "$F.log"; o=$(menu 4)
+
 # rollback where an optional file cannot be restored (directory read-only): services back,
 # probation kept so the next boot retries the optional file
 o=$(menu 3); boot; boot

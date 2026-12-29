@@ -1337,19 +1337,7 @@ check 'after delete all: a new install works from nothing' 'echo "$o" | grep -q 
 # packaged one's interface, whose "settings service" is the file $F/setting (absent: no answer);
 # tests/btfast_stock_test.sh runs the packaged tool against the stock server.
 check 'btfast: packaged with its pinned md5; off after a normal install, nothing of it on the car' '[ "$(m5 "$PKG/btfast-set")" = "$(cat "$PKG/btfast-set.md5")" ] && menu | grep -q "^btfast    : off" && [ ! -e "$B/btfast-set" ]'
-cat > "$PKG/btfast-set" <<STUB
-#!/bin/sh
-echo "\$1" >> "$F/setting.calls"
-[ -f "$F/setting" ] || exit 1
-v=\$(cat "$F/setting")
-case "\$1:\$v" in
-    on:5000) [ ! -f "$F/setting.fail" ] || exit 1; echo 2000 > "$F/setting";;
-    off:2000) [ ! -f "$F/setting.fail" ] || exit 1; echo 5000 > "$F/setting";;
-    on:2000|off:5000|get:*) ;;
-    *) exit 1;;
-esac
-case "\$(cat "$F/setting")" in 5000) echo btfast=stock;; 2000) echo btfast=ours;; *) echo "btfast=other:\$v";; esac
-STUB
+cat "$REPO/tests/btfast/standin.sh" > "$PKG/btfast-set" || exit 1
 m5 "$PKG/btfast-set" > "$PKG/btfast-set.md5"
 BT=$F/usb/CMUTUNE-BTFAST; val() { cat "$F/setting" 2>/dev/null; }
 bt() { menu | sed -n 's/^btfast    : //p'; }
@@ -1363,7 +1351,7 @@ check 'btfast: a damaged tool is refused' '[ "$(bt)" = off ] && [ "$(val)" = 500
 mv "$F.btpin" "$PKG/btfast-set.md5"
 echo 3000 > "$F/setting"; o=$(menu 3)
 check 'btfast: a foreign value is refused and kept, phase 1 still on' 'echo "$o" | grep -q "is 3000" && [ "$(val)" = 3000 ] && [ "$(bt)" = off ] && echo "$o" | grep -q "^Phase 1 on"'
-echo 5000 > "$F/setting"; : > "$F/setting.fail"; o=$(menu 3); rm -f "$F/setting.fail"
+echo 5000 > "$F/setting"; : > "$F/setting.failon"; o=$(menu 3); rm -f "$F/setting.failon"
 check 'btfast: a failed write leaves it off without a record' '[ "$(bt)" = off ] && [ "$(val)" = 5000 ] && ! ls "$B/applied" | grep -q incomingConnTimeout'
 o=$(menu 3)
 check 'btfast: the file turns it on' '[ "$(val)" = 2000 ] && echo "$o" | grep -q "^on : com/jci" && [ "$(bt)" = on ]'

@@ -2675,17 +2675,7 @@ check 'restore without jci-dialog: originals back, restarted' 'orig_all && resta
 # opt-in item btfast (CMUTUNE-BTFAST at the USB root), with a stand-in tool whose service is $F/setting
 mkdir -p "$F/jci/bca" "$F/jci/lib"; cp "$ROOTFS/jci/bca/svcjcibca.so" "$F/jci/bca/"; cp "$ROOTFS/jci/lib/libjcisettings.so" "$F/jci/lib/"
 cp -p "$U/cmutune/btfast-set" "$F/bt.tool"; cp -p "$U/cmutune/btfast-set.md5" "$F/bt.md5"
-cat > "$U/cmutune/btfast-set" <<STUB
-#!/bin/sh
-case "\$#:\$1" in 1:get|1:on|1:off) ;; *) exit 2;; esac
-[ -f "$F/setting" ] || exit 1
-case "\$1:\$(cat "$F/setting")" in
-    on:5000) [ ! -f "$F/setting.failon" ] || exit 1; echo 2000 > "$F/setting";;
-    off:2000) echo 5000 > "$F/setting";;
-esac
-v=\$(cat "$F/setting")
-case "\$v" in 5000) echo btfast=stock;; 2000) echo btfast=ours;; *) echo "btfast=other:\$v"; exit 3;; esac
-STUB
+cat "$REPO/tests/btfast/standin.sh" > "$U/cmutune/btfast-set" || exit 1
 m5 "$U/cmutune/btfast-set" > "$U/cmutune/btfast-set.md5"
 # as car/btfast-set.c answers: 2 for another command, 3 for a value of another tool, which it tells and keeps
 bt_sim() { echo "$1" > "$F/setting"; shift; bs_o=$(sh "$U/cmutune/btfast-set" "$@"); bs_rc=$?; echo "$bs_o $bs_rc $(cat "$F/setting")"; }

@@ -2677,13 +2677,62 @@ mkdir -p "$F/jci/bca" "$F/jci/lib"; cp "$ROOTFS/jci/bca/svcjcibca.so" "$F/jci/bc
 cp -p "$U/cmutune/btfast-set" "$F/bt.tool"; cp -p "$U/cmutune/btfast-set.md5" "$F/bt.md5"
 cat > "$U/cmutune/btfast-set" <<STUB
 #!/bin/sh
+case "\$#:\$1" in 1:get|1:on|1:off) ;; *) exit 2;; esac
 [ -f "$F/setting" ] || exit 1
-case "\$1" in on) echo 2000 > "$F/setting";; off) echo 5000 > "$F/setting";; esac
-if [ "\$(cat "$F/setting")" = 5000 ]; then echo btfast=stock; else echo btfast=ours; fi
+case "\$1:\$(cat "$F/setting")" in
+    on:5000) [ ! -f "$F/setting.failon" ] || exit 1; echo 2000 > "$F/setting";;
+    off:2000) echo 5000 > "$F/setting";;
+esac
+v=\$(cat "$F/setting")
+case "\$v" in 5000) echo btfast=stock;; 2000) echo btfast=ours;; *) echo "btfast=other:\$v"; exit 3;; esac
 STUB
 m5 "$U/cmutune/btfast-set" > "$U/cmutune/btfast-set.md5"
+# as car/btfast-set.c answers: 2 for another command, 3 for a value of another tool, which it tells and keeps
+bt_sim() { echo "$1" > "$F/setting"; shift; bs_o=$(sh "$U/cmutune/btfast-set" "$@"); bs_rc=$?; echo "$bs_o $bs_rc $(cat "$F/setting")"; }
+BT_SIM=$(for c in '5000 get' '5000 on' '2000 get' '2000 off' '5000 state' 5000 '5000 get on' '3000 get' '3000 on' '3000 off'; do bt_sim $c; done | tr '\n' ',')
+checkv 'btfast stand-in: only get, on and off; a foreign value is told and kept' \
+    '[ "$BT_SIM" = "btfast=stock 0 5000,btfast=ours 0 2000,btfast=ours 0 2000,btfast=stock 0 5000, 2 5000, 2 5000, 2 5000,btfast=other:3000 3 3000,btfast=other:3000 3 3000,btfast=other:3000 3 3000," ]' 'echo "$BT_SIM"'
 echo 5000 > "$F/setting"; : > "$U/CMUTUNE-BTFAST"; touch_run 1; reset
 check 'btfast: INSTALL with the file on the stick turns it on' 'sm_is "$P1_SM" && [ "$(cat "$F/setting")" = 2000 ]'
+# A failed (re)install puts the two opt-in items back as they were at the press, whatever the
+# stick's marker files ask for now; what could not be put back is on the screen as a change.
+optins() {   # camwarn btfast (on | off): the marker files
+    rm -f "$U/CMUTUNE-HIDE-CAMERA-WARNING" "$U/CMUTUNE-BTFAST"
+    [ "$1" = off ] || : > "$U/CMUTUNE-HIDE-CAMERA-WARNING"
+    [ "$2" = off ] || : > "$U/CMUTUNE-BTFAST"
+}
+opts_are() {   # camwarn btfast: what the car has
+    case "$(m5 "$F$CAM")" in "$(m5 "$ROOTFS$CAM")") oa_c=off;; "$(want "$CAM")") oa_c=on;; *) oa_c=other;; esac
+    case "$(cat "$F/setting")" in 5000) oa_b=off;; 2000) oa_b=on;; *) oa_b=other;; esac
+    [ "$oa_c $oa_b" = "$1 $2" ]
+}
+opt_start() { optins "$1" "$2"; sh "$U/cmutune/menu" 1 3 >/dev/null 2>&1; reset; repin; opts_are "$1" "$2" || bad "setup: opt-ins $1 $2"; }
+opt_reinstall_fails() { : > "$F/trial.fail"; touch_run 0 2 1 1 0; }
+stopped_at() { grep -q "Stopped: $1. Not restarted." "$DLOG" && ! restarted && ct_on; }
+opt_seen='opts_are x x; echo "camwarn=$oa_c btfast=$oa_b"; tails "$DLOG"; grep "changed from the start" "$LOG_U"'
+dt_on
+for c in 'off off on on' 'on on off off' 'on off off on'; do
+    was=${c% * *}; opt_start $was; optins ${c#* * }; opt_reinstall_fails   # before, then the markers
+    checkv "opt-ins: AA DR fails in REINSTALL, camwarn and btfast $was, markers ${c#* * }: as before, nothing changed" \
+        'stopped_at "AA DR" && opts_are $was && pin_ok && grep -q "Nothing was changed" "$DLOG"' "$opt_seen"
+done
+opt_start on on; echo 3000 > "$F/setting"; optins off off; opt_reinstall_fails
+checkv 'opt-ins: a Bluetooth value another tool set stays through a failed REINSTALL' \
+    'stopped_at "AA DR" && opts_are on other && [ "$(cat "$F/setting")" = 3000 ] && grep -q "Nothing was changed" "$DLOG"' "$opt_seen"
+echo 2000 > "$F/setting"
+opt_start on on; optins off off; : > "$F/setting.failon"; opt_reinstall_fails; rm -f "$F/setting.failon"
+checkv 'opt-ins: btfast that cannot be put back is told as a change' \
+    'stopped_at "AA DR" && opts_are on off && grep -q "Changed: CMU TUNE" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"' "$opt_seen"
+opt_start off off; optins on on; dt_off; : > "$F/tt.fail"; touch_run 0 2 1 1 0
+checkv 'opt-ins: DRIVE TOUCH fails, the finished steps stay: the opt-ins now on are told' \
+    'stopped_at "DRIVE TOUCH" && opts_are on on && grep -q "Changed: CMU TUNE" "$DLOG"' "$opt_seen"
+reset; dt_on
+optins on on; ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); optins off off; echo '1 precheck_failed:locked' > "$F/reb.mode"
+touch_run 1 0
+checkv 'opt-ins: AA DR fails after AA TOUCH turned CMU TUNE off and on: as before, nothing changed' \
+    'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && ! restarted && sm_is "$CT_STOCK" && prof_on && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && opts_are on on && grep -q "Nothing was changed" "$DLOG"' "$opt_seen"
+reset; optins off on; ct_off_car; touch_run 1; reset
+check 'opt-ins: installed with btfast for the next checks' 'sm_is "$P1_SM" && opts_are off on'
 mv "$F/setting" "$F/setting.away"; : > "$RT"; touch_run
 check 'restore, settings service silent: not done, no restart' 'sm_is "$ORIG_SM" && ! restarted && grep -q "^restore: result=1" "$LOG_U"'
 mv "$F/setting.away" "$F/setting"; : > "$RT"; touch_run

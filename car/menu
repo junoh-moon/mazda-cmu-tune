@@ -117,16 +117,25 @@ profiler_off() {
 # A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
 OPTIONAL='menus cache meters xmvoice noradio cpidle camwarn logquiet usbquiet uiprobe aafade radio btfast'
+# Whether an opt-in item is wanted: its marker file at the USB root; while touch.sh puts a failed
+# install back, the state it had before (CMUTUNE_OPT_BACK, touch.sh opt_ins), whatever the markers say.
+opted_in() {   # item marker
+    case " ${CMUTUNE_OPT_BACK:-} " in
+        *" $1=on "*|*" $1=mixed "*) return 0;;
+        *" $1="*) return 1;;
+    esac
+    [ -f "$(dirname "$HERE")/$2" ]
+}
 optional_on() {
     for it in $OPTIONAL; do
-        if [ "$it" = btfast ] && [ ! -f "$(dirname "$HERE")/CMUTUNE-BTFAST" ]; then
+        if [ "$it" = btfast ] && ! opted_in btfast CMUTUNE-BTFAST; then
             [ "$(item_state btfast)" = foreign ] || item_off btfast > /dev/null ||
                 echo "WARN: btfast not all original ($(item_state btfast))"
             continue
         fi
         ms=$(item_state "$it")
         # Hiding a safety warning requires an explicit choice on this install stick.
-        if [ "$it" = camwarn ] && [ ! -f "$HERE/../CMUTUNE-HIDE-CAMERA-WARNING" ]; then
+        if [ "$it" = camwarn ] && ! opted_in camwarn CMUTUNE-HIDE-CAMERA-WARNING; then
             case "$ms" in
                 on|mixed) item_off camwarn || echo 'WARN: camwarn could not restore the camera warning';;
             esac

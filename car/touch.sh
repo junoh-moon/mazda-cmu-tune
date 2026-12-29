@@ -301,6 +301,8 @@ state() {
     awk -v k="$1" 'index($0, k)==1 {sub(/^[^:]*: */, ""); print; exit}' "$OUT.st"
 }
 field() { echo "$1" | awk '{print $1}'; }
+# The two opt-in items (car/menu opted_in) in the last reading of state: "camwarn=off btfast=on "
+opt_ins() { awk '/^(camwarn|btfast) *:/ {printf "%s=%s ", $1, $3}' "$OUT.st"; }
 
 # whole seconds since power-on, without a process (read of a /proc file can fail with the value
 # read on the CMU: the value counts, the status does not)
@@ -604,6 +606,7 @@ snap() {
     s_p1=$(state 'phase1    :')
     case "$s_p1" in on) s_ct="on $(head -n 1 "$BASE/installed-version" 2>/dev/null)";; *) s_ct=$s_p1;; esac
     s_ct="$s_ct, profiler $(field "$(state 'profiler  :')")"
+    for k in $(opt_ins); do [ "${k#*=}" = off ] || s_ct="$s_ct, ${k%%=*} ${k#*=}"; done
     dr_health
     case "$DRH" in
         absent) s_dr=none;; interrupted) s_dr=interrupted;;
@@ -644,6 +647,10 @@ step_fail() {
     log_line "install: stopped at $1 ($2)"
     mixed=no
     if [ "$1" != DRIVE_TOUCH ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
+        # an opt-in item only taken back (no marker on this stick) is a write too
+        if [ "$CT_RAN" = yes ] && [ "${CT_WROTE:-yes}" = no ]; then
+            state 'phase1    :' >/dev/null; [ "$(opt_ins)" = "$OPT_START" ] || CT_WROTE=yes
+        fi
         # back toward the start only if phase 1 wrote something this run (CT_WROTE, review
         # 2026-12-09 round 2 F3); a step that failed without writing leaves the car as it was
         if { [ "$CT_RAN" = yes ] || [ "$ct_was" = on ]; } && [ "${CT_WROTE:-yes}" != no ]; then
@@ -652,10 +659,14 @@ step_fail() {
         if [ "$AT_RAN" = yes ]; then
             sh "$HERE/aatouch.sh" remove > "$OUT" 2>&1; log_block 'aatouch remove' "$OUT"; note_ro
         fi
+        # the opt-in items as they were at the press, not as this stick's markers ask
+        # (an explicit export: BusyBox 1.19 ash, see ct_apply)
+        CMUTUNE_OPT_BACK=$OPT_START; export CMUTUNE_OPT_BACK
         if [ "${CT_WROTE:-yes}" != no ] && [ "$ct_was" = on ] && [ "$mixed" = no ] && [ "$p1" != on ] && ! ct_apply; then   # p1: to_original's
             # it failed again: all the way off (profiler too), or FIX when even that leaves it mixed
             to_original noalign "$ct_off_choice" >/dev/null; [ $? = 1 ] && mixed=yes
         fi
+        unset CMUTUNE_OPT_BACK
     fi
     # AA DR follows whatever files are in place now, if this run changed them (a failed AA DR
     # registration alone is not retried)
@@ -781,7 +792,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     if [ "$ct_was" = on ] || [ -d "$RADIO_SAVED" ] || [ -d "$RADIO" ]; then
         ct_off_choice=touch-phase1-off
     fi
-    snap > "$OUT.snap0"; ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
+    snap > "$OUT.snap0"; OPT_START=$(opt_ins); ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
     # REINSTALL of an AA DR that is not running normally: its logs first, before anything changes
     case "$DR_DO" in update|repair) dr_save_first || { DRH_REUSE=no; step_fail AA_DR logs_not_saved; return 0; };; esac
     DRH_REUSE=no; DRH_FP=   # the steps below change the car: every later reading is a new one

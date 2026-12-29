@@ -2766,15 +2766,16 @@ checkv 'opt-ins: camera opt-out with a damaged backup: told, not restarted' \
 reset; touch_run 0 2 1 1
 checkv 'opt-ins: REINSTALL again shows the camera warning, restarted' 'opts_are off off && restarted' "$opt_seen"
 reset
-# A later step that fails after a failed opt-out still takes everything back (the service, which refused
-# during AA TOUCH and CMU TUNE, works again when AA DR is looked at)
+# Exercise both a transient refusal and one lasting through rollback.
+for refusal in transient persistent; do
 optins off on; ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); optins off off; : > "$F/setting.failoff"
 echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
-echo "[ ! -f '$OA/libpatch-blmjciaapa.so' ] || rm -f '$F/setting.failoff'" > "$F/reb.hook"
+[ "$refusal" = persistent ] || echo "[ ! -f '$OA/libpatch-blmjciaapa.so' ] || rm -f '$F/setting.failoff'" > "$F/reb.hook"
 touch_run 1 0; rm -f "$F/reb.hook"
-checkv 'opt-ins: AA DR fails after a failed opt-out: AA TOUCH out, CMU TUNE, Bluetooth and AA DR as before' \
-    '[ ! -e "$F/setting.failoff" ] && grep -q "^WARN: btfast not all original" "$LOG_U" && grep -q "Stopped: AA DR. Not restarted." "$DLOG" && ! restarted && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && sm_is "$CT_STOCK" && prof_on && pin_ok && opts_are off on && grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
+checkv "opt-ins: AA DR fails after $refusal opt-out failure: AA TOUCH out, CMU TUNE, Bluetooth and AA DR as before" \
+    '{ [ "$refusal" = persistent ] || [ ! -e "$F/setting.failoff" ]; } && grep -q "^WARN: btfast not all original" "$LOG_U" && grep -q "Stopped: AA DR. Not restarted." "$DLOG" && ! restarted && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && sm_is "$CT_STOCK" && prof_on && pin_ok && opts_are off on && [ "$(cat "$CTB/probation")" = 0 ] && grep -q "Nothing was changed" "$DLOG"' "$bt_seen"
 rm -f "$F/setting.failoff"; echo "$(car_v)" > "$U/bundle-version"; reset
+done
 optins on on; ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); optins off off; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
 checkv 'opt-ins: AA DR fails after AA TOUCH turned CMU TUNE off and on: as before, nothing changed' \

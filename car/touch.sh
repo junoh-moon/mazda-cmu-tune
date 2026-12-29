@@ -356,7 +356,12 @@ to_original() {
     run_menu "${2:-4}" || :
     p1=$(state 'phase1    :')
     if [ "$p1" != off ]; then log_line "original: phase1 '$p1'"; return 1; fi
-    if optional_left_screen; then log_line 'original: optional files not original yet'; return 1; fi
+    if optional_left_screen; then
+        # During failed INSTALL recovery only, keep the profiler for ct_apply
+        # if the remaining items are already on as they were at the press.
+        if [ -n "${3:-}" ] && ! optional_left_screen "$3"; then return 0; fi
+        log_line 'original: optional files not original yet'; return 1
+    fi
     reg=0
     if [ "${1:-}" = noalign ]; then :
     elif [ "$(sm_sum)" != "$before" ] || [ "${1:-}" = always ]; then mx5dr_align || reg=2; fi
@@ -655,7 +660,9 @@ step_fail() {
         # back toward the start only if phase 1 wrote something this run (CT_WROTE, review
         # 2026-12-09 round 2 F3); a step that failed without writing leaves the car as it was
         if { [ "$CT_RAN" = yes ] || [ "$ct_was" = on ]; } && [ "${CT_WROTE:-yes}" != no ]; then
-            to_original noalign "$ct_off_choice" >/dev/null; [ $? = 1 ] && mixed=yes
+            keep_opts=
+            [ "$ct_was" != on ] || keep_opts=$OPT_START
+            to_original noalign "$ct_off_choice" "$keep_opts" >/dev/null; [ $? = 1 ] && mixed=yes
         fi
         if [ "$AT_RAN" = yes ]; then
             sh "$HERE/aatouch.sh" remove > "$OUT" 2>&1; log_block 'aatouch remove' "$OUT"; note_ro
@@ -1325,7 +1332,9 @@ do_tools() {   # return 1 = BACK to More
 # An optional item is not original, in the last reading of state (both callers have just made one:
 # a reading per item asked a silent settings service again each time)
 optional_left_screen() {
-    awk '/^(menus|cache|meters|xmvoice|noradio|cpidle|camwarn|logquiet|usbquiet|uiprobe|aafade|radio|btfast) *:/ && $3 ~ /^(on|mixed)$/ {f = 1}
+    awk -v keep=" ${1:-} " '/^(menus|cache|meters|xmvoice|noradio|cpidle|camwarn|logquiet|usbquiet|uiprobe|aafade|radio|btfast) *:/ && $3 ~ /^(on|mixed)$/ {
+            if ($3 != "on" || !index(keep, " " $1 "=on ")) f = 1
+        }
         END {exit !f}' "$OUT.st"
 }
 

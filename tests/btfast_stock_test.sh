@@ -6,6 +6,8 @@
 # configuration. The value is always read back by a separate client (tests/btfast/peek.c).
 # Usage: sh tests/btfast_stock_test.sh <stock rootfs> <arm gcc>   (after build_package.py --arm-cc)
 #   QEMU_ARM and MX5DR_PROOT name qemu-arm and proot. A missing input fails.
+# The server listens on the fixed 127.0.0.1:5000 and PRoot does not separate the network, so runs
+# take turns (BTFAST_LOCK, waited for BTFAST_LOCK_WAIT s) and stop when the server there is not ours.
 set -u
 REPO=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)
 RF=$1; CC=$2; PKG=$REPO/out/cmutune
@@ -15,6 +17,14 @@ check() { if eval "$2"; then pass=$((pass+1)); echo "ok   $1"; else failn=$((fai
 for f in "$PKG/btfast-set" "$PKG/btfast-set.md5" "$RF/jci/settings/settings" "$RF/jci/lib/libjcisettings.so"; do
     [ -f "$f" ] || { echo "FAIL missing $f (a skipped test counts as failed)"; exit 1; }
 done
+die() { echo "FAIL $*; stopped"; exit 1; }
+LOCK=${BTFAST_LOCK:-/tmp/btfast-stock-test.lock}
+exec 8<> "$LOCK" || die "cannot open the lock $LOCK"
+flock -n 8 || { echo "waiting for the run that holds $LOCK"; flock -w "${BTFAST_LOCK_WAIT:-1800}" 8; } || die "the lock $LOCK stays held"
+listeners() { cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '$4 == "0A" && $2 ~ /:1388$/ {print $10}'; }   # socket inodes, port 5000
+vacant() { [ -r /proc/net/tcp ] || die 'cannot read /proc/net/tcp'
+    [ -z "$(listeners)" ] || die '127.0.0.1:5000 is in use by another settings server'; }
+vacant
 T=$(mktemp -d /tmp/btfast.XXXXXX); SRV="$T/data"
 # Signal only our own server (up records its PID; PRoot has no PID namespace), never its PRoot: that one
 # ends by itself after the server and removes its bind placeholders from the stock root. server.up lasts until then.
@@ -25,7 +35,7 @@ stop() { for sig in "$1" KILL; do
     done
     [ ! -e "$T/server.up" ] || { failn=$((failn+1)); echo 'FAIL the PRoot of the settings server did not end'; }; }
 # Another run's server, as far as its command line tells: it must outlive this test's stops
-mkdir "$T/uri=server:"; : > "$T/uri=server:/other"; tail -f "$T/uri=server://other" & decoy=$!
+mkdir "$T/uri=server:"; : > "$T/uri=server:/other"; tail -f "$T/uri=server://other" 8>&- & decoy=$!
 w=; trap 'kill "$decoy" $w 2>/dev/null; stop KILL; rm -rf "$T"' EXIT
 trap 'exit 1' HUP INT TERM
 # The shared stock root (PRoot puts bind placeholders of mode 0 there and removes them when it ends)
@@ -42,10 +52,13 @@ guest() { PROOT_NO_SECCOMP=1 "$MX5DR_PROOT" -q "$QEMU_ARM" -r "$RF" -b "$T/data:
 # the library functions, as car/menu and car/boot.sh call them (HERE = the stick, or $BASE at boot)
 lib() { guest /bin/sh -c 'HERE=$1; . "$HERE/lib.sh"; shift; "$@"' sh "${HERE_AT:-/mnt/cmutune}" "$@" 2>&1; }
 peek() { guest LD_LIBRARY_PATH=/jci/lib /mnt/peek "$@" 2>/dev/null | sed -n 's/^peek=//p'; }
-up() { rm -f "$T/tmp/server.pid"; : > "$T/server.up"
+# Started = it answers, and the one listener is a socket of our server's own process.
+ours() { l=$(listeners); [ -n "$l" ] && ls -l "/proc/$(cat "$T/tmp/server.pid" 2>/dev/null)/fd" 2>/dev/null | grep -qF "socket:[$l]"; }
+up() { vacant; rm -f "$T/tmp/server.pid"; : > "$T/server.up"
     { guest /bin/sh -c 'echo $$ > /tmp/server.pid; export LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib
-        exec /jci/settings/settings --uri=server:// --proxy=tcpip://' </dev/null >"$T/srv.log" 2>&1; rm -f "$T/server.up"; } &
-    n=0; while [ -z "$(peek 2>/dev/null)" ] && [ "$n" -lt 40 ]; do sleep 1; n=$((n+1)); done; }
+        exec /jci/settings/settings --uri=server:// --proxy=tcpip://' </dev/null >"$T/srv.log" 2>&1; rm -f "$T/server.up"; } 8>&- &
+    n=0; until ours && [ -n "$(peek)" ]; do
+        n=$((n+1)); [ "$n" -le 40 ] || die 'our settings server does not answer on 127.0.0.1:5000'; sleep 1; done; }
 REC=$T/dp/cmu-tune/applied/com__jci__blm__bca__incomingConnTimeout.rec
 STORE=$SRV/com/jci/cpp/settings/F43AC577.bin
 
@@ -53,6 +66,13 @@ s=$(date +%s); o=$(lib item_on btfast); rc=$?; took=$(($(date +%s) - s))
 check "no settings server: refused in bounded time (${took} s), nothing recorded" '[ "$rc" != 0 ] && [ "$took" -lt 60 ] && echo "$o" | grep -q "does not answer" && [ ! -e "$REC" ]'
 up
 check 'factory value 5000' '[ "$(peek)" = 5000 ]'
+# this script again beside our server: it must stop before it writes (its own lock = a run that knows no lock)
+if [ -z "${BTFAST_LOCK:-}" ]; then
+    o=$(BTFAST_LOCK=$T/lock timeout -k 20 25 sh "$0" "$RF" "$CC" 2>&1); rc=$?
+    check 'endpoint in use: a second run stops at once, our value unchanged' '[ "$rc" = 1 ] && echo "$o" | grep -q "^FAIL .*127.0.0.1:5000 is in use" && [ "$(peek)" = 5000 ]'
+    o=$(BTFAST_LOCK_WAIT=1 timeout -k 20 25 sh "$0" "$RF" "$CC" 2>&1); rc=$?
+    check 'lock held: a second run waits, then stops, our value unchanged' '[ "$rc" = 1 ] && echo "$o" | grep -q "^FAIL .*lock" && [ "$(peek)" = 5000 ]'
+fi
 check 'state off without a record' '[ "$(lib item_state btfast)" = off ]'
 o=$(lib item_on btfast); rc=$?
 check 'apply: 5000 -> 2000, recorded, state on' '[ "$rc" = 0 ] && [ "$(peek)" = 2000 ] && [ -f "$REC" ] && [ "$(lib item_state btfast)" = on ]'
@@ -65,18 +85,25 @@ stop KILL; up
 check 'apply survives a killed server (power cut)' '[ "$(peek)" = 2000 ] && [ "$(lib item_state btfast)" = on ]'
 o=$(lib item_on btfast); rc=$?
 check 'apply again: nothing to do' '[ "$rc" = 0 ] && [ "$(peek)" = 2000 ]'
+peek poke 5000 >/dev/null
+check 'a restore cut before its flush: 5000 in memory only, state mixed, not off' '[ "$(peek)" = 5000 ] && [ "$(lib item_state btfast)" = mixed ]'
+stop KILL; up
+check 'the cut restore is lost with the server: 2000 again, state on' '[ "$(peek)" = 2000 ] && [ "$(lib item_state btfast)" = on ]'
+peek poke 5000 >/dev/null; o=$(lib item_off btfast); rc=$?; stop KILL; up
+check 'restoring again after the cut flushes: 5000 survives a killed server, record gone' '[ "$rc" = 0 ] && [ "$(peek)" = 5000 ] && [ ! -e "$REC" ]'
+o=$(lib item_on btfast)
 stop TERM; up
 check 'apply survives an orderly restart, the other setting kept' '[ "$(peek)" = 2000 ] && [ -n "$other" ] && [ "$(peek other)" = "$other" ]'
 
 # boot-time restore: only $BASE (no stick), and the server comes up later than the caller
 cp "$PKG/lib.sh" "$PKG/manifest.txt" "$PKG/stock-md5.txt" "$T/dp/cmu-tune/"
-stop TERM
+stop TERM; vacant
 check 'server away: state mixed (ours, not confirmed), never off' '[ "$(lib item_state btfast)" = mixed ]'
 o=$(lib item_off btfast); rc=$?
 check 'server away: restore refused, record kept' '[ "$rc" != 0 ] && [ -f "$REC" ]'
 mv "$T/usb/cmutune" "$T/usb/away"
 (sleep 5; up) & w=$!
-o=$(HERE_AT=/data_persist/cmu-tune lib eval 'setting_wait 90; item_off btfast'); rc=$?; wait "$w"; w=
+o=$(HERE_AT=/data_persist/cmu-tune lib eval 'setting_wait 90; item_off btfast'); rc=$?; wait "$w" || exit 1; w=
 mv "$T/usb/away" "$T/usb/cmutune"
 check 'restore from the car alone, waiting for the server' '[ "$rc" = 0 ] && [ "$(peek)" = 5000 ] && [ ! -e "$REC" ] && [ ! -e "$T/dp/cmu-tune/btfast-set" ]'
 stop KILL; up
@@ -86,7 +113,7 @@ check 'restore again: nothing to do' '[ "$rc" = 0 ] && [ "$(peek)" = 5000 ]'
 
 # power cut between the record and the write
 mkdir -p "${REC%/*}"; printf '5000\n2000 btfast\n' > "$REC"
-check 'record without the write: reads off' '[ -z "$(lib setting_store)" ] && [ "$(lib item_state btfast)" = off ]'
+check 'record without the write: reads mixed (a cut restore looks the same)' '[ -z "$(lib setting_store)" ] && [ "$(lib item_state btfast)" = mixed ]'
 o=$(lib item_off btfast)
 check 'record without the write: cleared' '[ ! -e "$REC" ] && [ "$(peek)" = 5000 ]'
 

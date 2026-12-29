@@ -318,9 +318,11 @@ hide_state() {
 # written before the value changes ("<stock value>", then "<our value> <item>").
 # The value is read and changed only by the packaged tool (car/btfast-set.c), which asks the running
 # service; it runs from $BASE, where item_on puts it, only while it has its pinned md5.
-# No record = off, and the service is not asked. With a record: off = the stock value, on = ours,
-# foreign = another value (never touched), mixed = no answer or no intact tool in $BASE: ours, but
-# not known to be restored. Reading the state writes nothing; only on and off put the tool there.
+# No record = off, and the service is not asked. With a record: on = our value, foreign = another
+# value (never touched), mixed = ours, but not known to be restored: no answer, no intact tool in
+# $BASE, or the stock value. That one may be only in the service's memory (off cut before its
+# flush) and be lost with the next start; only setting_off, after a confirmed flush, removes the
+# record. Reading the state writes nothing; only on and off put the tool there.
 SETTING_TOOL=$BASE/btfast-set
 SETTING_LIB=/jci/lib/libjcisettings.so   # the client library the tool calls: stock-md5.txt pins it
 SETTING_USER=/jci/bca/svcjcibca.so       # the reader the value was examined for; pinned too, for on
@@ -352,7 +354,7 @@ setting_wait() {
 }
 setting_state() {   # key
     [ -f "$(rec_name "$1")" ] || { echo off; return 0; }
-    case "$(setting_ask get)" in stock) echo off;; ours) echo on;; other:*) echo foreign;; *) echo mixed;; esac
+    case "$(setting_ask get)" in ours) echo on;; other:*) echo foreign;; *) echo mixed;; esac
 }
 setting_stock() {   # path: the car's file is the stock one the package names
     ss_h=$(stock_hash "$1")

@@ -8,7 +8,9 @@ echo "$1" >> "$F/setting.calls"
 case "$1:$(cat "$F/setting")" in
     on:5000|off:2000)
         [ ! -f "$F/setting.fail$1" ] || exit 1
-        if [ "$1" = on ]; then echo 2000; else echo 5000; fi > "$F/setting" || exit 1;;
+        if [ "$1" = on ]; then echo 2000; else echo 5000; fi > "$F/setting" || exit 1
+        # A restore interrupted after set but before flush (btfast_stock_test.sh).
+        [ "$1" != off ] || [ ! -f "$F/setting.cut" ] || exit 1;;
 esac
 v=$(cat "$F/setting")
 case "$v" in 5000) echo btfast=stock;; 2000) echo btfast=ours;; *) echo "btfast=other:$v"; exit 3;; esac

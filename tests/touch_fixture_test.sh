@@ -2793,12 +2793,19 @@ rm -f "$U/CMUTUNE-BTFAST"; mv "$F/bt.tool" "$U/cmutune/btfast-set"; mv "$F/bt.md
 # CMUTUNE-RESTORE from this USB still puts them back, as its only change.
 OLD=$U/old; cp -r "$U/cmutune" "$OLD"
 for n in menu lib.sh; do git -C "$REPO" show "v1.6.18:car/$n" > "$OLD/$n" || bad "setup: v1.6.18 car/$n"; done
-for n in manifest.txt stock-md5.txt; do grep -v -e '[.]ivf' -e '^btfast' "$U/cmutune/$n" > "$OLD/$n"; done
+for n in manifest.txt stock-md5.txt; do grep -v -e '[.]ivf' -e '^btfast' -e 'svcjcinativegui.so' "$U/cmutune/$n" > "$OLD/$n"; done
 vids_stock() { for n in TranLogo newLoopLogo; do cmp -s "$F/jci/resources/$n.ivf" "$ROOTFS/jci/resources/$n.ivf" || return 1; done; }
 touch_run 1; reset; o=$(sh "$OLD/menu" 4 2 8 2>&1)
 checkv 'v1.6.18 REMOVE after this install: its folder gone, both boot videos still ours' 'orig_all && [ ! -e "$F/data_persist/cmu-tune" ] && [ "$(m5 "$F/jci/resources/TranLogo.ivf")" = "$(want /jci/resources/TranLogo.ivf)" ] && [ "$(m5 "$F/jci/resources/newLoopLogo.ivf")" = "$(want /jci/resources/newLoopLogo.ivf)" ]' 'echo "$o" | tail -n 5'
 repin; : > "$RT"; touch_run
 checkv 'restore after v1.6.18 REMOVE: both boot videos original, no dialog, restarted' 'vids_stock && orig_all && [ ! -s "$DLOG" ] && restarted && [ ! -e "$F/data_persist/cmu-tune-video" ]' 'tails "$LOG_U"'
+reset; repin; : > "$U/CMUTUNE-HIDE-CAMERA-WARNING"; touch_run 1; reset
+rm -f "$U/CMUTUNE-HIDE-CAMERA-WARNING"; o=$(sh "$OLD/menu" 4 2 8 2>&1); repin
+checkv 'old REMOVE leaves only optional edits, including the hidden camera warning' 'orig_all && [ ! -e "$F/data_persist/cmu-tune" ] && ! vids_stock && [ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]' 'echo "$o" | tail -5'
+touch_run 0
+checkv 'old REMOVE: LATER leaves the remaining edits alone' 'grep -q "FIX puts" "$DLOG" && ! restarted && ! vids_stock && [ "$(m5 "$F$CAM")" = c475542039598b5c0b9c598414577fe4 ]' 'tails "$DLOG"'
+touch_run 1
+checkv 'old REMOVE: FIX restores videos and camera warning without reinstalling' 'grep -q "Fixed. Restarting" "$DLOG" && restarted && orig_all && vids_stock && cmp -s "$F$CAM" "$ROOTFS$CAM" && pin_ok' 'tails "$DLOG" "$LOG_U"'
 rm -rf "$OLD"
 rm -f "$RT" "$RT.done"; reset; repin
 
